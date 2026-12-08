@@ -346,9 +346,9 @@ class P0P1TrainingFixesTest(unittest.TestCase):
         self.assertAlmostEqual(float(default_terms["forward_velocity_cost"]), 0.0, places=6)
 
         huber_cfg = Rolling3DRewardConfig(
-            forward_velocity=4.0,
-            forward_velocity_sigma_m_s=0.12,
-            forward_velocity_huber=3.0,
+            forward_velocity=6.0,
+            forward_velocity_sigma_m_s=0.15,
+            forward_velocity_huber=0.8,
             roll_progress=0.0,
             turning_forward_velocity_scale=1.0,
         )
@@ -356,8 +356,83 @@ class P0P1TrainingFixesTest(unittest.TestCase):
         moderate["forward_velocity"] = np.asarray(0.70, dtype=np.float32)
         cost_100 = float(reward_terms_3d(np, huber_cfg, inputs)["forward_velocity_cost"])
         cost_070 = float(reward_terms_3d(np, huber_cfg, moderate)["forward_velocity_cost"])
-        self.assertLess(cost_100, -5.0)
+        self.assertLess(cost_100, -2.5)
         self.assertLess(cost_100, cost_070)
+        # Non-saturated Huber tail keeps a strong deceleration gradient above v=1.05, cmd=0.42.
+        high_err = dict(inputs)
+        high_err["forward_velocity"] = np.asarray(1.05, dtype=np.float32)
+        high_err["forward_velocity_command"] = np.asarray(0.42, dtype=np.float32)
+        high_err2 = dict(high_err)
+        high_err2["forward_velocity"] = np.asarray(1.06, dtype=np.float32)
+        slope = (
+            float(reward_terms_3d(np, huber_cfg, high_err2)["forward_velocity_cost"])
+            - float(reward_terms_3d(np, huber_cfg, high_err)["forward_velocity_cost"])
+        ) / 0.01
+        self.assertLess(slope, -4.0)
+
+    def test_deceleration_recipe_never_incentivizes_early_suicide(self):
+        from dillo_mjx.reward_3d import Rolling3DRewardConfig, reward_terms_3d
+        from tests.test_mjx_3d_reward import zero_inputs
+
+        cfg = Rolling3DRewardConfig(
+            forward_velocity=6.0,
+            forward_velocity_sigma_m_s=0.15,
+            forward_velocity_huber=0.8,
+            yaw_rate_command=3.0,
+            roll_progress=0.0,
+            turning_forward_velocity_scale=1.0,
+        )
+        braking_inputs = zero_inputs()
+        braking_inputs["forward_velocity"] = np.asarray(1.05, dtype=np.float32)
+        braking_inputs["forward_velocity_command"] = np.asarray(0.42, dtype=np.float32)
+        braking_step = float(sum(reward_terms_3d(np, cfg, braking_inputs).values()))
+
+        settled_inputs = zero_inputs()
+        settled_inputs["forward_velocity"] = np.asarray(0.45, dtype=np.float32)
+        settled_inputs["forward_velocity_command"] = np.asarray(0.45, dtype=np.float32)
+        settled_step = float(sum(reward_terms_3d(np, cfg, settled_inputs).values()))
+
+        discount = 0.99
+        episode_return = sum(
+            (discount**t) * (braking_step if t < 75 else settled_step)
+            for t in range(500)
+        )
+        self.assertGreater(episode_return, 300.0)
+
+    def test_reset_ppo_actor_policy_std_preserves_mean_and_sets_std(self):
+        from dillo_mjx.rolling_student_dr_ppo_3d import reset_ppo_actor_policy_std_3d
+
+        rng = np.random.default_rng(11)
+        ppo_params = {
+            "params": {
+                "hidden_0": {
+                    "kernel": rng.normal(size=(5, 4)).astype(np.float32),
+                    "bias": rng.normal(size=(4,)).astype(np.float32),
+                },
+                "hidden_1": {
+                    "kernel": rng.normal(size=(4, 16)).astype(np.float32),
+                    "bias": rng.normal(size=(16,)).astype(np.float32),
+                },
+            }
+        }
+        updated = reset_ppo_actor_policy_std_3d(np, ppo_params, initial_std=0.05)
+        old_head = ppo_params["params"]["hidden_1"]
+        new_head = updated["params"]["hidden_1"]
+        np.testing.assert_array_equal(new_head["kernel"][:, :8], old_head["kernel"][:, :8])
+        np.testing.assert_array_equal(new_head["bias"][:8], old_head["bias"][:8])
+        np.testing.assert_array_equal(new_head["kernel"][:, 8:], 0.0)
+        actual_std = np.logaddexp(0.0, new_head["bias"][8:]) + 0.001
+        np.testing.assert_allclose(actual_std, 0.05, atol=1e-6)
+
+    def test_takeover_commands_handles_zero_slew_without_freezing(self):
+        from dillo_mjx.rolling_speed_tracking import takeover_commands
+
+        vx, yaw, active = takeover_commands(
+            np, np.array([0.95]), np.array([0.45]), np.array([-0.06]), np.array([0.02]), 0.0, 0.0
+        )
+        np.testing.assert_allclose(vx, [0.45])
+        np.testing.assert_allclose(yaw, [-0.06])
+        self.assertFalse(bool(active[0]))
 
     def test_roll_student_ppo_deceleration_recipe_cli_defaults_and_overrides(self):
         from scripts import train_mjx_3d_roll_student_dr_ppo as ppo_script
@@ -382,15 +457,33 @@ class P0P1TrainingFixesTest(unittest.TestCase):
             )
             self.assertAlmostEqual(args.command_interval_s, 2.5)
             self.assertEqual(args.roll_progress_weight, 0.0)
-            self.assertEqual(args.forward_velocity_huber_weight, 3.0)
-            self.assertAlmostEqual(args.forward_velocity_sigma, 0.12)
+            self.assertEqual(args.forward_tracking_weight, 6.0)
+            self.assertEqual(args.yaw_tracking_weight, 3.0)
+            self.assertEqual(args.forward_velocity_huber_weight, 0.8)
+            self.assertAlmostEqual(args.forward_velocity_sigma, 0.15)
             self.assertTrue(args.resample_commands_on_reset)
             self.assertEqual(args.deceleration_command_probability, 0.5)
             self.assertEqual(args.student_anchor_weight, 0.0)
             self.assertEqual(args.handoff_speed_slew_m_s2, 0.0)
-            self.assertAlmostEqual(args.initial_policy_std, 0.06)
-            self.assertAlmostEqual(args.learning_rate, 5.0e-5)
+            self.assertAlmostEqual(args.initial_policy_std, 0.05)
+            self.assertAlmostEqual(args.learning_rate, 3.0e-5)
             self.assertAlmostEqual(args.clipping_epsilon, 0.15)
+            self.assertTrue(args.reset_policy_std)
+
+            critic_args = ppo_script.parse_args(
+                [
+                    str(student),
+                    "--controller",
+                    str(controller),
+                    "--command-conditioned",
+                    "--rolling-snapshots",
+                    "--deceleration-recipe",
+                    "--critic-only",
+                    "--out",
+                    str(root / "out_critic"),
+                ]
+            )
+            self.assertFalse(critic_args.reset_policy_std)
 
             custom = ppo_script.parse_args(
                 [
@@ -404,12 +497,14 @@ class P0P1TrainingFixesTest(unittest.TestCase):
                     "3.0",
                     "--learning-rate",
                     "0.0001",
+                    "--no-reset-policy-std",
                     "--out",
                     str(root / "out2"),
                 ]
             )
             self.assertAlmostEqual(custom.command_interval_s, 3.0)
             self.assertAlmostEqual(custom.learning_rate, 1.0e-4)
+            self.assertFalse(custom.reset_policy_std)
 
     @unittest.skipUnless(HAS_JAX, "jax not installed")
     def test_full_reset_wrapper_imports_when_jax_present(self):

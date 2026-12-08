@@ -10,9 +10,17 @@ def heading_displacement(xp, dx, dy, previous_heading, heading):
 def takeover_commands(xp, initial_speed, target_speed, target_yaw, elapsed_s,
                       speed_slew, yaw_slew):
     elapsed_s = xp.maximum(elapsed_s, 0.0)
-    speed = initial_speed + xp.clip(target_speed - initial_speed,
-                                   -speed_slew * elapsed_s, speed_slew * elapsed_s)
-    yaw = xp.clip(target_yaw, -yaw_slew * elapsed_s, yaw_slew * elapsed_s)
+    if speed_slew > 0:
+        speed = initial_speed + xp.clip(target_speed - initial_speed,
+                                        -speed_slew * elapsed_s, speed_slew * elapsed_s)
+    else:
+        shape = xp.broadcast_shapes(xp.shape(initial_speed), xp.shape(target_speed), xp.shape(elapsed_s))
+        speed = xp.broadcast_to(xp.asarray(target_speed), shape)
+    if yaw_slew > 0:
+        yaw = xp.clip(target_yaw, -yaw_slew * elapsed_s, yaw_slew * elapsed_s)
+    else:
+        shape = xp.broadcast_shapes(xp.shape(initial_speed), xp.shape(target_yaw), xp.shape(elapsed_s))
+        yaw = xp.broadcast_to(xp.asarray(target_yaw), shape)
     transitioning = (xp.abs(speed - target_speed) > 1e-6) | (xp.abs(yaw - target_yaw) > 1e-6)
     return speed, yaw, transitioning
 

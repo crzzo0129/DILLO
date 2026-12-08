@@ -163,3 +163,38 @@ def expand_ppo_actor_to_controller_3d(xp, ppo_params):
         "bias": controller_bias,
     }
     return {**ppo_params, "params": result}
+
+
+def reset_ppo_actor_policy_std_3d(xp, ppo_params, *, initial_std: float):
+    """Preserve PPO actor location weights while resetting exploration std."""
+
+    params = _params_mapping(ppo_params)
+    dense_names = sorted(
+        (name for name in params if name.startswith("hidden_")),
+        key=lambda name: int(name.split("_")[-1]),
+    )
+    if not dense_names:
+        raise ValueError("PPO actor has no hidden layers")
+    head_name = dense_names[-1]
+    head = params[head_name]
+    action_size = ROLLING_STUDENT_PPO_ACTION_SIZE_3D
+    kernel = head.get("kernel")
+    bias = head.get("bias")
+    if (
+        getattr(kernel, "ndim", None) != 2
+        or kernel.shape[1] != 2 * action_size
+        or getattr(bias, "shape", None) != (2 * action_size,)
+    ):
+        raise ValueError("expected an 8-action tanh-normal PPO output head")
+    location_kernel = kernel[:, :action_size]
+    location_bias = bias[:action_size]
+    scale_logit = tanh_normal_scale_logit_3d(initial_std)
+    scale_kernel = xp.zeros_like(location_kernel)
+    scale_bias = xp.full((action_size,), scale_logit, dtype=location_bias.dtype)
+    result = {name: dict(value) for name, value in params.items()}
+    result[head_name] = {
+        **head,
+        "kernel": xp.concatenate((location_kernel, scale_kernel), axis=1),
+        "bias": xp.concatenate((location_bias, scale_bias)),
+    }
+    return {**ppo_params, "params": result}

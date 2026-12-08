@@ -42,7 +42,7 @@ class Rolling3DRewardConfig:
     forward_velocity: float = 0.0
     forward_velocity_sigma_m_s: float = 0.10
     forward_velocity_huber: float = 0.0
-    forward_velocity_huber_clip: float = 4.0
+    forward_velocity_huber_clip: float = 6.0
     turning_forward_velocity_scale: float = 0.0
     lateral_velocity: float = 1.0
     lateral_velocity_sigma_m_s: float = 0.20

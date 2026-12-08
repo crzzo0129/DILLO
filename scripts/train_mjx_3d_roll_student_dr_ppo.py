@@ -34,6 +34,7 @@ from dillo_mjx.rolling_student_dr_ppo_3d import (
     controller_student_output_layer_name_3d,
     expand_ppo_actor_to_controller_3d,
     initialize_ppo_actor_from_student_3d,
+    reset_ppo_actor_policy_std_3d,
 )
 from dillo_mjx.runtime import configure_cloud_runtime, describe_runtime
 from dillo_mjx.startup_rolling_3d import (
@@ -181,6 +182,12 @@ def parse_args(argv=None):
                         help="adaptive learning rate ceiling; defaults to --learning-rate")
     parser.add_argument("--entropy-cost", type=float, default=1.0e-4)
     parser.add_argument("--initial-policy-std", type=float, default=0.05)
+    parser.add_argument(
+        "--reset-policy-std",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="when using --restore-ppo, reset the actor exploration std to --initial-policy-std while preserving mean weights",
+    )
     parser.add_argument("--discounting", type=float, default=0.99)
     parser.add_argument("--unroll-length", type=int, default=20)
     parser.add_argument("--updates-per-batch", type=int, default=4)
@@ -229,10 +236,14 @@ def parse_args(argv=None):
             args.command_interval_s = 2.5
         if args.roll_progress_weight is None:
             args.roll_progress_weight = 0.0
+        if args.forward_tracking_weight is None:
+            args.forward_tracking_weight = 6.0
+        if args.yaw_tracking_weight is None:
+            args.yaw_tracking_weight = 3.0
         if args.forward_velocity_huber_weight is None:
-            args.forward_velocity_huber_weight = 3.0
+            args.forward_velocity_huber_weight = 0.8
         if args.forward_velocity_sigma is None:
-            args.forward_velocity_sigma = 0.12
+            args.forward_velocity_sigma = 0.15
         if args.deceleration_command_probability is None:
             args.deceleration_command_probability = 0.5
         args.resample_commands_on_reset = True
@@ -241,11 +252,15 @@ def parse_args(argv=None):
         if not _flag_set("--handoff-speed-slew-m-s2"):
             args.handoff_speed_slew_m_s2 = 0.0
         if not _flag_set("--initial-policy-std"):
-            args.initial_policy_std = 0.06
+            args.initial_policy_std = 0.05
         if not _flag_set("--learning-rate"):
-            args.learning_rate = 5.0e-5
+            args.learning_rate = 3.0e-5
         if not _flag_set("--clipping-epsilon"):
             args.clipping_epsilon = 0.15
+        if args.reset_policy_std is None:
+            args.reset_policy_std = not (args.critic_only or args.eval_only)
+    if args.reset_policy_std is None:
+        args.reset_policy_std = False
     if args.deceleration_command_probability is None:
         args.deceleration_command_probability = 0.0
     if args.steering_calibration is not None and not args.command_conditioned:
@@ -365,6 +380,8 @@ def parse_args(argv=None):
             parser.error("use a constant learning rate for --critic-only; actor KL is zero when frozen")
     if not math.isfinite(args.initial_policy_std) or args.initial_policy_std <= 0.001:
         parser.error("--initial-policy-std must be greater than 0.001")
+    if args.reset_policy_std and (args.critic_only or args.eval_only):
+        parser.error("--reset-policy-std cannot be combined with --critic-only or --eval-only")
     if not 0.0 < args.discounting <= 1.0:
         parser.error("--discounting must be in (0, 1]")
     if args.episode_length < 1 or args.unroll_length < 1 or args.updates_per_batch < 1:
@@ -724,6 +741,18 @@ def main(argv=None):
         else:
             restore_params = model_io.load_params(args.restore_ppo)
         restore_source = str(args.restore_ppo.resolve())
+        if args.reset_policy_std:
+            restore_params = (
+                restore_params[0],
+                reset_ppo_actor_policy_std_3d(
+                    np, restore_params[1], initial_std=args.initial_policy_std
+                ),
+                restore_params[2],
+            )
+            print(
+                f"[reset policy std] preserved restored actor mean; reset exploration std to {args.initial_policy_std:g}",
+                flush=True,
+            )
 
     randomization_fn = None if args.dr_strength == 0.0 else make_student_deploy_domain_randomization_fn_3d(
         deploy_settings,
@@ -733,23 +762,28 @@ def main(argv=None):
     controller_config = student_controller_config(train_env.mj_model)
     controller_config['forward_velocity_frame'] = task.forward_velocity_frame
     if args.handoff_bank is not None:
-        from dillo_mjx.rolling_student_snapshot_pool import read_handoff_bank, handoff_split_indices
-        handoff_bank, _ = read_handoff_bank(args.handoff_bank)
-        training_rows, _ = handoff_split_indices(handoff_bank['trajectory_id'])
-        controller_config['export_contract'] = 'rolling_command_ppo_36x20_heading_handoff_v3'
-        controller_config['handoff_command_transition'] = {
-            'initial_speed_source':'per_snapshot_measured_1s_heading_speed_in_training',
-            'runtime_initial_speed_estimate_m_s':float(np.clip(np.median(handoff_bank['speed'][training_rows]),
-                task.forward_command_min_m_s,task.handoff_initial_speed_max_m_s)),
-            'runtime_estimate_note':'Training-split median is an approximate deployment fallback, not a live velocity measurement.',
-            'speed_slew_m_s2':task.handoff_speed_slew_m_s2,
-            'yaw_slew_rad_s2':task.handoff_yaw_slew_rad_s2,
-            'initial_speed_max_m_s':task.handoff_initial_speed_max_m_s,
-            'final_speed_range_m_s':[task.forward_command_min_m_s,task.forward_command_max_m_s],
-            'requires_matching_runtime_upgrade':True}
-        print(f"[handoff tracking] frame={task.forward_velocity_frame} final_vx="
-              f"{task.forward_command_min_m_s}..{task.forward_command_max_m_s} "
-              f"slew={task.handoff_speed_slew_m_s2}m/s^2; fixed final commands, 10s recipe", flush=True)
+        if task.handoff_speed_slew_m_s2 > 0:
+            from dillo_mjx.rolling_student_snapshot_pool import read_handoff_bank, handoff_split_indices
+            handoff_bank, _ = read_handoff_bank(args.handoff_bank)
+            training_rows, _ = handoff_split_indices(handoff_bank['trajectory_id'])
+            controller_config['export_contract'] = 'rolling_command_ppo_36x20_heading_handoff_v3'
+            controller_config['handoff_command_transition'] = {
+                'initial_speed_source':'per_snapshot_measured_1s_heading_speed_in_training',
+                'runtime_initial_speed_estimate_m_s':float(np.clip(np.median(handoff_bank['speed'][training_rows]),
+                    task.forward_command_min_m_s,task.handoff_initial_speed_max_m_s)),
+                'runtime_estimate_note':'Training-split median is an approximate deployment fallback, not a live velocity measurement.',
+                'speed_slew_m_s2':task.handoff_speed_slew_m_s2,
+                'yaw_slew_rad_s2':task.handoff_yaw_slew_rad_s2,
+                'initial_speed_max_m_s':task.handoff_initial_speed_max_m_s,
+                'final_speed_range_m_s':[task.forward_command_min_m_s,task.forward_command_max_m_s],
+                'requires_matching_runtime_upgrade':True}
+            print(f"[handoff tracking] frame={task.forward_velocity_frame} final_vx="
+                  f"{task.forward_command_min_m_s}..{task.forward_command_max_m_s} "
+                  f"slew={task.handoff_speed_slew_m_s2}m/s^2; fixed final commands, 10s recipe", flush=True)
+        else:
+            print(f"[handoff tracking] frame={task.forward_velocity_frame} final_vx="
+                  f"{task.forward_command_min_m_s}..{task.forward_command_max_m_s} "
+                  f"direct takeover (slew=0); compatible with rolling_command_ppo_36x20_batchnorm_v1", flush=True)
     history = []
     pending_survival_stop = None
 
