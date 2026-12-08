@@ -135,7 +135,18 @@ def build_handoff_snapshot_pool(base_env, path, *, count, seed, evaluation=False
 
 def append_handoff_pool(mature, handoff):
     import jax
-    return jax.tree_util.tree_map(lambda a,b:np.concatenate((np.asarray(a),np.asarray(b)),axis=0),mature,handoff)
+
+    def _concat(a, b):
+        arr_a = np.asarray(a)
+        arr_b = np.asarray(b)
+        if arr_a.ndim == 2 and arr_b.ndim == 2 and arr_a.shape[1] != arr_b.shape[1]:
+            if arr_a.shape[1] == 1:
+                arr_a = np.repeat(arr_a, arr_b.shape[1], axis=1)
+            elif arr_b.shape[1] == 1:
+                arr_b = np.repeat(arr_b, arr_a.shape[1], axis=1)
+        return np.concatenate((arr_a, arr_b), axis=0)
+
+    return jax.tree_util.tree_map(_concat, mature, handoff)
 
 
 def tracking_focus_snapshot_cdf(pool, *, speed_min, speed_max):

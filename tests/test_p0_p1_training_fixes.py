@@ -507,6 +507,17 @@ class P0P1TrainingFixesTest(unittest.TestCase):
             self.assertFalse(custom.reset_policy_std)
 
     @unittest.skipUnless(HAS_JAX, "jax not installed")
+    def test_append_handoff_pool_aligns_single_segment_to_multi_segment(self):
+        from dillo_mjx.rolling_student_snapshot_pool import append_handoff_pool
+
+        mature = ({"v_cmd_sequence": np.array([[0.6], [0.5]], dtype=np.float32)}, np.zeros((2, 4)))
+        handoff = ({"v_cmd_sequence": np.array([[0.45, 0.45, 0.45, 0.45]], dtype=np.float32)}, np.ones((1, 4)))
+        merged = append_handoff_pool(mature, handoff)
+        self.assertEqual(merged[0]["v_cmd_sequence"].shape, (3, 4))
+        np.testing.assert_allclose(merged[0]["v_cmd_sequence"][0], [0.6, 0.6, 0.6, 0.6])
+        np.testing.assert_allclose(merged[0]["v_cmd_sequence"][2], [0.45, 0.45, 0.45, 0.45])
+
+    @unittest.skipUnless(HAS_JAX, "jax not installed")
     def test_full_reset_wrapper_imports_when_jax_present(self):
         from dillo_mjx.full_reset_wrapper import wrap_full_reset_brax_env
 
