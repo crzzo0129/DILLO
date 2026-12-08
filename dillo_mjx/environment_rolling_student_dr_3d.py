@@ -323,12 +323,20 @@ def make_rolling_student_dr_env_3d(
                             dtype=jp.float32,
                         )
                     )
-                    prior_sequence = steering_prior_3d(
-                        jp,
-                        yaw_cmd_sequence,
-                        self.config.turn_command_k_turn,
-                        self.config.turn_command_prior_clip,
-                    )
+                    steering_table = getattr(self.base_env, "steering_table", None)
+                    if steering_table is not None:
+                        from dillo_mjx.steering_calibration import calibrated_steering_prior
+
+                        prior_sequence = calibrated_steering_prior(
+                            jp, steering_table, v_cmd_sequence, yaw_cmd_sequence
+                        )
+                    else:
+                        prior_sequence = steering_prior_3d(
+                            jp,
+                            yaw_cmd_sequence,
+                            self.config.turn_command_k_turn,
+                            self.config.turn_command_prior_clip,
+                        )
                     base_state = base_state.replace(
                         info={
                             **base_state.info,

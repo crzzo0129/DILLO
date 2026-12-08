@@ -139,7 +139,12 @@ def append_handoff_pool(mature, handoff):
     def _concat(a, b):
         arr_a = np.asarray(a)
         arr_b = np.asarray(b)
-        if arr_a.ndim == 2 and arr_b.ndim == 2 and arr_a.shape[1] != arr_b.shape[1]:
+        if (
+            arr_a.ndim >= 2
+            and arr_b.ndim == arr_a.ndim
+            and arr_a.shape[2:] == arr_b.shape[2:]
+            and arr_a.shape[1] != arr_b.shape[1]
+        ):
             if arr_a.shape[1] == 1:
                 arr_a = np.repeat(arr_a, arr_b.shape[1], axis=1)
             elif arr_b.shape[1] == 1:

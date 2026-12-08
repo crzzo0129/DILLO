@@ -126,13 +126,22 @@ def _load_student_policy_fn(path: Path, hidden_layers):
     return jax.jit(apply_action)
 
 
-def _override_commands(initial, v_seq_batch, yaw_seq_batch, task):
+def _override_commands(initial, v_seq_batch, yaw_seq_batch, task, env=None):
+    import jax
     import jax.numpy as jp
 
-    scale_seq = forward_command_to_target_scale_3d(jp, v_seq_batch)
-    prior_seq = steering_prior_3d(
-        jp, yaw_seq_batch, task.turn_command_k_turn, task.turn_command_prior_clip
-    )
+    steering_table = getattr(getattr(env, "base_env", None), "steering_table", None)
+    scale_seq = jax.vmap(lambda v: forward_command_to_target_scale_3d(jp, v))(v_seq_batch)
+    if steering_table is not None:
+        from dillo_mjx.steering_calibration import calibrated_steering_prior
+
+        prior_seq = jax.vmap(lambda v, y: calibrated_steering_prior(jp, steering_table, v, y))(
+            v_seq_batch, yaw_seq_batch
+        )
+    else:
+        prior_seq = jax.vmap(
+            lambda y: steering_prior_3d(jp, y, task.turn_command_k_turn, task.turn_command_prior_clip)
+        )(yaw_seq_batch)
     v0 = v_seq_batch[:, 0]
     y0 = yaw_seq_batch[:, 0]
     actor_hist = initial.obs["state"].at[:, 6].set(v0).at[:, 7].set(0.0).at[:, 8].set(y0)
@@ -378,6 +387,7 @@ def main(argv=None):
             jp.asarray(v_seq, dtype=jp.float32),
             jp.asarray(y_seq, dtype=jp.float32),
             task,
+            env=env,
         )
         jax.block_until_ready(init_state)
         scenario_initials[name] = init_state

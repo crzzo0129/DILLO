@@ -1123,6 +1123,7 @@ def make_brax_env_3d(
             self.config = task
             self.reward_config = reward_settings
             self.cem_reference = reference_settings
+            self.steering_table = steering_table
             self.seed = seed
             self.geometry_parameters = geometry_parameters_3d(task.geometry)
             self.terrain_config = (

@@ -510,12 +510,27 @@ class P0P1TrainingFixesTest(unittest.TestCase):
     def test_append_handoff_pool_aligns_single_segment_to_multi_segment(self):
         from dillo_mjx.rolling_student_snapshot_pool import append_handoff_pool
 
-        mature = ({"v_cmd_sequence": np.array([[0.6], [0.5]], dtype=np.float32)}, np.zeros((2, 4)))
-        handoff = ({"v_cmd_sequence": np.array([[0.45, 0.45, 0.45, 0.45]], dtype=np.float32)}, np.ones((1, 4)))
+        mature = (
+            {
+                "v_cmd_sequence": np.array([[0.6], [0.5]], dtype=np.float32),
+                "prior_sequence": np.ones((2, 1, 8), dtype=np.float32),
+            },
+            np.zeros((2, 4)),
+        )
+        handoff = (
+            {
+                "v_cmd_sequence": np.array([[0.45, 0.45, 0.45, 0.45]], dtype=np.float32),
+                "prior_sequence": np.full((1, 4, 8), 2.0, dtype=np.float32),
+            },
+            np.ones((1, 4)),
+        )
         merged = append_handoff_pool(mature, handoff)
         self.assertEqual(merged[0]["v_cmd_sequence"].shape, (3, 4))
+        self.assertEqual(merged[0]["prior_sequence"].shape, (3, 4, 8))
         np.testing.assert_allclose(merged[0]["v_cmd_sequence"][0], [0.6, 0.6, 0.6, 0.6])
         np.testing.assert_allclose(merged[0]["v_cmd_sequence"][2], [0.45, 0.45, 0.45, 0.45])
+        np.testing.assert_allclose(merged[0]["prior_sequence"][0], 1.0)
+        np.testing.assert_allclose(merged[0]["prior_sequence"][2], 2.0)
 
     @unittest.skipUnless(HAS_JAX, "jax not installed")
     def test_full_reset_wrapper_imports_when_jax_present(self):
