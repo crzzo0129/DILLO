@@ -2013,7 +2013,7 @@ def make_brax_env_3d(
                     )
                     else jp.asarray(task.reference_action_scale, dtype=jp.float32)
                 )
-                slow_err = prev_slow_v - applied_forward_command
+                slow_err = jp.maximum(prev_slow_v - applied_forward_command, 0.0)
                 trimmed_nom_scale = jp.clip(
                     nom_scale - task.reference_trim_gain * slow_err,
                     FORWARD_COMMAND_MIN_SCALE + 0.01,
@@ -2025,12 +2025,14 @@ def make_brax_env_3d(
                     - task.reference_brake_deadband_m_s,
                     0.0,
                 )
-                v_under = jp.maximum(
+                under_slow = jp.maximum(applied_forward_command - prev_slow_v, 0.0)
+                under_fast = jp.maximum(
                     applied_forward_command
                     - jp.maximum(prev_fast_v, prev_slow_v)
                     - task.reference_accel_deadband_m_s,
                     0.0,
                 )
+                v_under = jp.maximum(under_slow, under_fast)
                 effective_command_scale = jp.where(
                     v_over > 0.0,
                     jp.clip(
