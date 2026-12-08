@@ -85,9 +85,11 @@ class Rolling3DConfig:
     reference_startup_boost_duration_s: float = 0.25
     reference_speed_feedback_enabled: bool = False
     reference_speed_ema_tau_s: float = 0.06
-    reference_brake_gain: float = 3.2
-    reference_accel_gain: float = 3.0
-    reference_trim_gain: float = 0.8
+    reference_brake_gain: float = 4.0
+    reference_accel_gain: float = 3.2
+    reference_trim_gain: float = 0.25
+    reference_brake_deadband_m_s: float = 0.065
+    reference_accel_deadband_m_s: float = 0.050
     reference_min_brake_scale: float = -0.10
     reference_yaw_feedback_gain: float = 0.0
     reference_yaw_ema_tau_s: float = 0.16
@@ -268,6 +270,8 @@ def validate_3d_config(config: Rolling3DConfig) -> None:
         (config.reference_brake_gain, "reference_brake_gain"),
         (config.reference_accel_gain, "reference_accel_gain"),
         (config.reference_trim_gain, "reference_trim_gain"),
+        (config.reference_brake_deadband_m_s, "reference_brake_deadband_m_s"),
+        (config.reference_accel_deadband_m_s, "reference_accel_deadband_m_s"),
         (config.reference_yaw_feedback_gain, "reference_yaw_feedback_gain"),
     ):
         if not math.isfinite(value) or value < 0.0:

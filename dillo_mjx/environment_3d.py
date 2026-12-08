@@ -2016,15 +2016,19 @@ def make_brax_env_3d(
                 slow_err = prev_slow_v - applied_forward_command
                 trimmed_nom_scale = jp.clip(
                     nom_scale - task.reference_trim_gain * slow_err,
-                    FORWARD_COMMAND_MIN_SCALE,
+                    FORWARD_COMMAND_MIN_SCALE + 0.01,
                     FORWARD_COMMAND_MAX_SCALE,
                 )
                 v_over = jp.maximum(
-                    jp.minimum(prev_fast_v, prev_slow_v) - applied_forward_command,
+                    jp.minimum(prev_fast_v, prev_slow_v)
+                    - applied_forward_command
+                    - task.reference_brake_deadband_m_s,
                     0.0,
                 )
                 v_under = jp.maximum(
-                    applied_forward_command - jp.maximum(prev_fast_v, prev_slow_v),
+                    applied_forward_command
+                    - jp.maximum(prev_fast_v, prev_slow_v)
+                    - task.reference_accel_deadband_m_s,
                     0.0,
                 )
                 effective_command_scale = jp.where(

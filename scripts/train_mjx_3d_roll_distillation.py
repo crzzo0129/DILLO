@@ -169,9 +169,11 @@ def parse_args(argv=None):
                         help="probability of forcing a lower segment-0 speed command when resampling mixed-pool resets")
     parser.add_argument("--feedback-cem-teacher", action="store_true",
                         help="enable closed-loop heading-speed and yaw-rate feedback on the CEM reference teacher")
-    parser.add_argument("--reference-brake-gain", type=float, default=3.2)
-    parser.add_argument("--reference-accel-gain", type=float, default=3.0)
-    parser.add_argument("--reference-trim-gain", type=float, default=0.8)
+    parser.add_argument("--reference-brake-gain", type=float, default=4.0)
+    parser.add_argument("--reference-accel-gain", type=float, default=3.2)
+    parser.add_argument("--reference-trim-gain", type=float, default=0.25)
+    parser.add_argument("--reference-brake-deadband-m-s", type=float, default=0.065)
+    parser.add_argument("--reference-accel-deadband-m-s", type=float, default=0.050)
     parser.add_argument("--reference-min-brake-scale", type=float, default=-0.10)
     parser.add_argument("--reference-speed-ema-tau-s", type=float, default=0.06)
     parser.add_argument("--reference-yaw-feedback-gain", type=float, default=0.0)
@@ -367,6 +369,10 @@ def parse_args(argv=None):
         parser.error("--save-every must be nonnegative")
     if not math.isfinite(args.reference_trim_gain) or args.reference_trim_gain < 0.0:
         parser.error("--reference-trim-gain must be finite and nonnegative")
+    for flag_name in ("reference_brake_deadband_m_s", "reference_accel_deadband_m_s"):
+        val = getattr(args, flag_name)
+        if not math.isfinite(val) or val < 0.0:
+            parser.error(f"--{flag_name.replace('_', '-')} must be finite and nonnegative")
     if args.teacher_source is None:
         args.teacher_source = "privileged" if args.teacher is not None else "cem"
     if args.controller is None:
@@ -612,7 +618,9 @@ def _task(
             reference_speed_ema_tau_s=args.reference_speed_ema_tau_s,
             reference_brake_gain=args.reference_brake_gain,
             reference_accel_gain=args.reference_accel_gain,
-            reference_trim_gain=getattr(args, "reference_trim_gain", 0.8),
+            reference_trim_gain=getattr(args, "reference_trim_gain", 0.25),
+            reference_brake_deadband_m_s=getattr(args, "reference_brake_deadband_m_s", 0.065),
+            reference_accel_deadband_m_s=getattr(args, "reference_accel_deadband_m_s", 0.050),
             reference_min_brake_scale=args.reference_min_brake_scale,
             reference_yaw_feedback_gain=getattr(args, "reference_yaw_feedback_gain", 0.0),
         )
