@@ -43,6 +43,8 @@ class Rolling3DRewardConfig:
     forward_velocity_sigma_m_s: float = 0.10
     forward_velocity_huber: float = 0.0
     forward_velocity_huber_clip: float = 6.0
+    use_smoothed_forward_velocity: bool = False
+    overspeed_huber_multiplier: float = 1.0
     turning_forward_velocity_scale: float = 0.0
     lateral_velocity: float = 1.0
     lateral_velocity_sigma_m_s: float = 0.20
@@ -189,6 +191,19 @@ def reward_terms_3d(xp, config: Rolling3DRewardConfig, inputs):
         xp.abs(inputs["yaw_rate_command"]) > 1e-3, 1.0, 0.0
     )
     not_turning = 1.0 - turning
+    tracked_forward_velocity = (
+        inputs.get("smoothed_forward_velocity", inputs["forward_velocity"])
+        if config.use_smoothed_forward_velocity
+        else inputs["forward_velocity"]
+    )
+    forward_velocity_error = (
+        tracked_forward_velocity - inputs["forward_velocity_command"]
+    )
+    forward_cost_multiplier = xp.where(
+        forward_velocity_error > 0.0,
+        config.overspeed_huber_multiplier,
+        1.0,
+    )
     return {
         "roll_progress": config.roll_progress * clipped_progress,
         "roll_mismatch": -config.roll_mismatch * inputs["mismatch_progress"],
@@ -199,21 +214,18 @@ def reward_terms_3d(xp, config: Rolling3DRewardConfig, inputs):
             + config.turning_forward_velocity_scale * turning
         )
         * xp.exp(
-            -xp.square(
-                inputs["forward_velocity"]
-                - inputs["forward_velocity_command"]
-            )
+            -xp.square(forward_velocity_error)
             / config.forward_velocity_sigma_m_s**2
         ),
         "forward_velocity_cost": -config.forward_velocity_huber
+        * forward_cost_multiplier
         * (
             not_turning
             + config.turning_forward_velocity_scale * turning
         )
         * bounded_huber_cost_3d(
             xp,
-            inputs["forward_velocity"]
-            - inputs["forward_velocity_command"],
+            forward_velocity_error,
             config.forward_velocity_sigma_m_s,
             config.forward_velocity_huber_clip,
         ),

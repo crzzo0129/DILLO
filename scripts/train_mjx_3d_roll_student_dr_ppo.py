@@ -164,6 +164,10 @@ def parse_args(argv=None):
                         help="Huber/bounded-linear overspeed & underspeed penalty weight (strong deceleration gradient)")
     parser.add_argument("--forward-velocity-sigma", type=float, default=None,
                         help="forward velocity tracking scale in m/s")
+    parser.add_argument("--use-smoothed-forward-velocity", action=argparse.BooleanOptionalAction, default=None,
+                        help="evaluate speed tracking on cycle-smoothed heading speed instead of noisy 20ms torso velocity")
+    parser.add_argument("--overspeed-huber-multiplier", type=float, default=None,
+                        help="asymmetric penalty multiplier when smoothed forward speed exceeds command")
     parser.add_argument("--yaw-tracking-weight", type=float,
                         help="override command-conditioned yaw tracking reward weight")
     parser.add_argument("--resample-commands-on-reset", action="store_true",
@@ -237,13 +241,17 @@ def parse_args(argv=None):
         if args.roll_progress_weight is None:
             args.roll_progress_weight = 0.0
         if args.forward_tracking_weight is None:
-            args.forward_tracking_weight = 6.0
+            args.forward_tracking_weight = 8.0
         if args.yaw_tracking_weight is None:
-            args.yaw_tracking_weight = 3.0
+            args.yaw_tracking_weight = 3.5
         if args.forward_velocity_huber_weight is None:
-            args.forward_velocity_huber_weight = 0.8
+            args.forward_velocity_huber_weight = 0.6
         if args.forward_velocity_sigma is None:
-            args.forward_velocity_sigma = 0.15
+            args.forward_velocity_sigma = 0.10
+        if args.use_smoothed_forward_velocity is None:
+            args.use_smoothed_forward_velocity = True
+        if args.overspeed_huber_multiplier is None:
+            args.overspeed_huber_multiplier = 2.5
         if args.deceleration_command_probability is None:
             args.deceleration_command_probability = 0.5
         args.resample_commands_on_reset = True
@@ -252,11 +260,17 @@ def parse_args(argv=None):
         if not _flag_set("--handoff-speed-slew-m-s2"):
             args.handoff_speed_slew_m_s2 = 0.0
         if not _flag_set("--initial-policy-std"):
-            args.initial_policy_std = 0.05
+            args.initial_policy_std = 0.025
         if not _flag_set("--learning-rate"):
-            args.learning_rate = 3.0e-5
+            args.learning_rate = 1.0e-5
         if not _flag_set("--clipping-epsilon"):
-            args.clipping_epsilon = 0.15
+            args.clipping_epsilon = 0.05
+        if not _flag_set("--entropy-cost"):
+            args.entropy_cost = 0.0
+        if not _flag_set("--updates-per-batch"):
+            args.updates_per_batch = 1
+        if not _flag_set("--reward-scaling"):
+            args.reward_scaling = 0.1
         if args.reset_policy_std is None:
             args.reset_policy_std = not (args.critic_only or args.eval_only)
     if args.reset_policy_std is None:
@@ -342,6 +356,12 @@ def parse_args(argv=None):
         or args.forward_velocity_sigma <= 0
     ):
         parser.error("--forward-velocity-sigma requires command-conditioned mode and a finite positive value")
+    if args.overspeed_huber_multiplier is not None and (
+        not args.command_conditioned
+        or not math.isfinite(args.overspeed_huber_multiplier)
+        or args.overspeed_huber_multiplier <= 0
+    ):
+        parser.error("--overspeed-huber-multiplier requires command-conditioned mode and a finite positive value")
     if not math.isfinite(args.deceleration_command_probability) or not 0.0 <= args.deceleration_command_probability <= 1.0:
         parser.error("--deceleration-command-probability must be finite and in [0,1]")
     for name in ("forward_command_min_m_s", "forward_command_max_m_s",
@@ -564,7 +584,9 @@ def main(argv=None):
             ("yaw_rate_command", args.yaw_tracking_weight),
             ("roll_progress", args.roll_progress_weight),
             ("forward_velocity_huber", args.forward_velocity_huber_weight),
-            ("forward_velocity_sigma_m_s", args.forward_velocity_sigma)) if value is not None}
+            ("forward_velocity_sigma_m_s", args.forward_velocity_sigma),
+            ("use_smoothed_forward_velocity", args.use_smoothed_forward_velocity),
+            ("overspeed_huber_multiplier", args.overspeed_huber_multiplier)) if value is not None}
         reward_config = replace(reward_config, **overrides)
     critic_observation_size = ROLLING_STUDENT_PPO_CRITIC_OBSERVATION_SIZE_3D + (3 if args.command_conditioned else 0)
 

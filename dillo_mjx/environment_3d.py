@@ -1774,6 +1774,12 @@ def make_brax_env_3d(
             initial_yaw_rate = _world_yaw_rate_3d(
                 jp, data.qpos[3:7], data.qvel[3:6]
             )
+            initial_forward_speed = (
+                data.qvel[0] * jp.cos(initial_heading)
+                + data.qvel[1] * jp.sin(initial_heading)
+                if task.forward_velocity_frame == "heading"
+                else data.qvel[0]
+            )
             if task.forward_velocity_frame == "heading":
                 initial_lateral_velocity = (
                     -data.qvel[0] * jp.sin(initial_heading)
@@ -1810,6 +1816,7 @@ def make_brax_env_3d(
                 "previous_root_x": data.qpos[0],
                 "previous_root_y": data.qpos[1],
                 "cumulative_forward_distance_m": jp.zeros((), dtype=jp.float32),
+                "ema_forward_velocity": initial_forward_speed,
                 "handoff_snapshot": jp.zeros((), dtype=jp.float32),
                 "handoff_start_speed": forward_velocity_command,
                 "cumulative_rotation": jp.zeros((), dtype=jp.float32),
@@ -2166,6 +2173,11 @@ def make_brax_env_3d(
             cumulative_forward_distance = state.info["cumulative_forward_distance_m"] + distance_step
             translation_progress = distance_step / self.rolling_radius
             forward_velocity_m_s = distance_step / control_dt
+            ema_alpha = control_dt / (0.36 + control_dt)
+            prev_ema_v = state.info.get("ema_forward_velocity", forward_velocity_m_s)
+            ema_forward_velocity = (
+                (1.0 - ema_alpha) * prev_ema_v + ema_alpha * forward_velocity_m_s
+            )
             angular_velocity_y = jp.abs(data.qvel[4])
             rotation_progress = angular_velocity_y * control_dt
             cumulative_rotation = (
@@ -2188,18 +2200,30 @@ def make_brax_env_3d(
                 - state.info["previous_mismatch_potential"]
             )
             backward_progress = jp.maximum(-translation_progress, 0.0)
+            turning = (
+                jp.abs(applied_yaw_command) > 1e-3
+            ).astype(jp.float32)
             if task.forward_velocity_frame == "heading":
-                psi0 = state.info["initial_rolling_axis_heading"]
+                corridor_x = jp.where(turning > 0.5, root_x, state.info["initial_root_x"])
+                corridor_y = jp.where(turning > 0.5, root_y, state.info["initial_root_y"])
+                corridor_psi = jp.where(
+                    turning > 0.5,
+                    lateral_yaw,
+                    state.info["initial_rolling_axis_heading"],
+                )
                 lateral_drift = (
-                    -(root_x - state.info["initial_root_x"]) * jp.sin(psi0)
-                    + (root_y - state.info["initial_root_y"]) * jp.cos(psi0)
+                    -(root_x - corridor_x) * jp.sin(corridor_psi)
+                    + (root_y - corridor_y) * jp.cos(corridor_psi)
                 )
                 lateral_velocity = (
                     -data.qvel[0] * jp.sin(lateral_yaw)
                     + data.qvel[1] * jp.cos(lateral_yaw)
                 )
-                stability_yaw = wrapped_phase_error(jp, lateral_yaw, psi0)
+                stability_yaw = wrapped_phase_error(jp, lateral_yaw, corridor_psi)
             else:
+                corridor_x = state.info["initial_root_x"]
+                corridor_y = state.info["initial_root_y"]
+                corridor_psi = state.info["initial_rolling_axis_heading"]
                 lateral_drift = root_y - state.info["initial_root_y"]
                 lateral_velocity = data.qvel[1]
                 stability_yaw = lateral_yaw
@@ -2213,9 +2237,6 @@ def make_brax_env_3d(
                 )
                 / control_dt
             )
-            turning = (
-                jp.abs(applied_yaw_command) > 1e-3
-            ).astype(jp.float32)
             stability_cost = stability_error_cost_3d(
                 jp,
                 reward_settings,
@@ -2346,6 +2367,7 @@ def make_brax_env_3d(
                     "mismatch_progress": mismatch_progress,
                     "backward_progress": backward_progress,
                     "forward_velocity": forward_velocity_m_s,
+                    "smoothed_forward_velocity": ema_forward_velocity,
                     "forward_velocity_command": applied_forward_command,
                     "lateral_velocity": lateral_velocity,
                     "lateral_drift": lateral_drift,
@@ -2414,6 +2436,10 @@ def make_brax_env_3d(
             }
             info = {
                 **state.info,
+                "initial_root_x": corridor_x,
+                "initial_root_y": corridor_y,
+                "initial_rolling_axis_heading": corridor_psi,
+                "ema_forward_velocity": ema_forward_velocity,
                 "forward_velocity_command": forward_velocity_command,
                 "forward_command_scale": forward_command_scale,
                 "yaw_rate_command": yaw_rate_command,

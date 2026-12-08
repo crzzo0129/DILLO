@@ -100,7 +100,13 @@ def build_handoff_snapshot_pool(base_env, path, *, count, seed, evaluation=False
             'lateral_velocity':lateral_velocity, 'lateral_drift':jp.asarray(0.),
             'yaw_rate':_world_yaw_rate_3d(jp,data.qpos[3:7],data.qvel[3:6]),
             'yaw':stability_yaw})
-        info = {**state.info, 'initial_root_x':data.qpos[0], 'initial_root_y':data.qpos[1],
+        n_seg = state.info['v_cmd_sequence'].shape[0]
+        fixed_sequences = {
+            k: jp.repeat(state.info[k][:1], n_seg, axis=0)
+            for k in ('v_cmd_sequence', 'yaw_cmd_sequence', 'scale_sequence', 'prior_sequence')
+        }
+        info = {**state.info, **fixed_sequences,
+                'initial_root_x':data.qpos[0], 'initial_root_y':data.qpos[1],
                 'previous_root_x':data.qpos[0], 'previous_root_y':data.qpos[1],
                 'initial_rolling_axis_heading':heading,
                 'previous_rolling_axis_heading':heading, 'last_action':action,
@@ -108,6 +114,7 @@ def build_handoff_snapshot_pool(base_env, path, *, count, seed, evaluation=False
                 'rolling_phase':row['rolling_phase'], 'oscillator_phase':row['rolling_phase'],
                 'previous_same_side_foot_contact':contacts['same_side_foot_count']>0,
                 'previous_stability_cost':stability,
+                'ema_forward_velocity':row['speed'].astype(jp.float32),
                 'handoff_snapshot':jp.asarray(1.,dtype=jp.float32),
                 'handoff_start_speed':jp.clip(row['speed'],base_env.config.forward_command_min_m_s,
                                             base_env.config.handoff_initial_speed_max_m_s)}

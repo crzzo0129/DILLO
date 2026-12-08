@@ -434,6 +434,42 @@ class P0P1TrainingFixesTest(unittest.TestCase):
         np.testing.assert_allclose(yaw, [-0.06])
         self.assertFalse(bool(active[0]))
 
+    def test_smoothed_asymmetric_overspeed_reward_eliminates_cycloid_bias(self):
+        from dillo_mjx.reward_3d import Rolling3DRewardConfig, reward_terms_3d
+        from tests.test_mjx_3d_reward import zero_inputs
+
+        cfg = Rolling3DRewardConfig(
+            forward_velocity=8.0,
+            forward_velocity_sigma_m_s=0.10,
+            forward_velocity_huber=0.6,
+            use_smoothed_forward_velocity=True,
+            overspeed_huber_multiplier=2.5,
+            roll_progress=0.0,
+            turning_forward_velocity_scale=1.0,
+        )
+        base = zero_inputs()
+        base["forward_velocity_command"] = np.asarray(0.45, dtype=np.float32)
+
+        def mean_reward_with_cycloid(v_cm):
+            thetas = np.linspace(0.0, 2.0 * np.pi, 32, endpoint=False)
+            vals = []
+            for th in thetas:
+                inp = dict(base)
+                inp["forward_velocity"] = np.asarray(v_cm + 0.25 * np.cos(th), dtype=np.float32)
+                inp["smoothed_forward_velocity"] = np.asarray(v_cm, dtype=np.float32)
+                terms = reward_terms_3d(np, cfg, inp)
+                vals.append(float(terms["forward_velocity"] + terms["forward_velocity_cost"]))
+            return float(np.mean(vals))
+
+        self.assertGreater(mean_reward_with_cycloid(0.45), mean_reward_with_cycloid(0.52))
+        over = dict(base)
+        over["smoothed_forward_velocity"] = np.asarray(0.55, dtype=np.float32)
+        under = dict(base)
+        under["smoothed_forward_velocity"] = np.asarray(0.35, dtype=np.float32)
+        cost_over = float(reward_terms_3d(np, cfg, over)["forward_velocity_cost"])
+        cost_under = float(reward_terms_3d(np, cfg, under)["forward_velocity_cost"])
+        self.assertAlmostEqual(cost_over / cost_under, 2.5, places=5)
+
     def test_roll_student_ppo_deceleration_recipe_cli_defaults_and_overrides(self):
         from scripts import train_mjx_3d_roll_student_dr_ppo as ppo_script
 
@@ -457,17 +493,22 @@ class P0P1TrainingFixesTest(unittest.TestCase):
             )
             self.assertAlmostEqual(args.command_interval_s, 2.5)
             self.assertEqual(args.roll_progress_weight, 0.0)
-            self.assertEqual(args.forward_tracking_weight, 6.0)
-            self.assertEqual(args.yaw_tracking_weight, 3.0)
-            self.assertEqual(args.forward_velocity_huber_weight, 0.8)
-            self.assertAlmostEqual(args.forward_velocity_sigma, 0.15)
+            self.assertEqual(args.forward_tracking_weight, 8.0)
+            self.assertEqual(args.yaw_tracking_weight, 3.5)
+            self.assertEqual(args.forward_velocity_huber_weight, 0.6)
+            self.assertAlmostEqual(args.forward_velocity_sigma, 0.10)
+            self.assertTrue(args.use_smoothed_forward_velocity)
+            self.assertAlmostEqual(args.overspeed_huber_multiplier, 2.5)
             self.assertTrue(args.resample_commands_on_reset)
             self.assertEqual(args.deceleration_command_probability, 0.5)
             self.assertEqual(args.student_anchor_weight, 0.0)
             self.assertEqual(args.handoff_speed_slew_m_s2, 0.0)
-            self.assertAlmostEqual(args.initial_policy_std, 0.05)
-            self.assertAlmostEqual(args.learning_rate, 3.0e-5)
-            self.assertAlmostEqual(args.clipping_epsilon, 0.15)
+            self.assertAlmostEqual(args.initial_policy_std, 0.025)
+            self.assertAlmostEqual(args.learning_rate, 1.0e-5)
+            self.assertAlmostEqual(args.clipping_epsilon, 0.05)
+            self.assertEqual(args.entropy_cost, 0.0)
+            self.assertEqual(args.updates_per_batch, 1)
+            self.assertAlmostEqual(args.reward_scaling, 0.1)
             self.assertTrue(args.reset_policy_std)
 
             critic_args = ppo_script.parse_args(
