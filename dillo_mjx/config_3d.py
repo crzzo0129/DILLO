@@ -87,8 +87,9 @@ class Rolling3DConfig:
     reference_speed_ema_tau_s: float = 0.06
     reference_brake_gain: float = 3.2
     reference_accel_gain: float = 3.0
+    reference_trim_gain: float = 0.8
     reference_min_brake_scale: float = -0.10
-    reference_yaw_feedback_gain: float = 0.45
+    reference_yaw_feedback_gain: float = 0.0
     reference_yaw_ema_tau_s: float = 0.16
     residual_pair_differential_scale: float | None = None
     lateral_reflex_gain: float = 0.0
@@ -266,6 +267,7 @@ def validate_3d_config(config: Rolling3DConfig) -> None:
     for value, name in (
         (config.reference_brake_gain, "reference_brake_gain"),
         (config.reference_accel_gain, "reference_accel_gain"),
+        (config.reference_trim_gain, "reference_trim_gain"),
         (config.reference_yaw_feedback_gain, "reference_yaw_feedback_gain"),
     ):
         if not math.isfinite(value) or value < 0.0:

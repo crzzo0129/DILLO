@@ -1996,9 +1996,11 @@ def make_brax_env_3d(
             effective_command_scale = forward_command_scale
             effective_steering_prior = steering_prior
             if task.reference_speed_feedback_enabled:
+                prev_slow_v = state.info.get(
+                    "ema_forward_velocity", applied_forward_command
+                )
                 prev_fast_v = state.info.get(
-                    "fast_forward_velocity",
-                    state.info.get("ema_forward_velocity", applied_forward_command),
+                    "fast_forward_velocity", prev_slow_v
                 )
                 prev_yaw_ema = state.info.get(
                     "ema_heading_rate", state.info["rolling_axis_heading_rate"]
@@ -2011,16 +2013,29 @@ def make_brax_env_3d(
                     )
                     else jp.asarray(task.reference_action_scale, dtype=jp.float32)
                 )
-                v_err = prev_fast_v - applied_forward_command
+                slow_err = prev_slow_v - applied_forward_command
+                trimmed_nom_scale = jp.clip(
+                    nom_scale - task.reference_trim_gain * slow_err,
+                    FORWARD_COMMAND_MIN_SCALE,
+                    FORWARD_COMMAND_MAX_SCALE,
+                )
+                v_over = jp.maximum(
+                    jp.minimum(prev_fast_v, prev_slow_v) - applied_forward_command,
+                    0.0,
+                )
+                v_under = jp.maximum(
+                    applied_forward_command - jp.maximum(prev_fast_v, prev_slow_v),
+                    0.0,
+                )
                 effective_command_scale = jp.where(
-                    v_err > 0.0,
+                    v_over > 0.0,
                     jp.clip(
-                        nom_scale - task.reference_brake_gain * v_err,
+                        trimmed_nom_scale - task.reference_brake_gain * v_over,
                         task.reference_min_brake_scale,
                         FORWARD_COMMAND_MAX_SCALE,
                     ),
                     jp.clip(
-                        nom_scale - task.reference_accel_gain * v_err,
+                        trimmed_nom_scale + task.reference_accel_gain * v_under,
                         FORWARD_COMMAND_MIN_SCALE,
                         FORWARD_COMMAND_MAX_SCALE,
                     ),

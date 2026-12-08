@@ -585,11 +585,14 @@ class P0P1TrainingFixesTest(unittest.TestCase):
         default_cfg = Rolling3DConfig()
         validate_3d_config(default_cfg)
         self.assertFalse(default_cfg.reference_speed_feedback_enabled)
+        self.assertEqual(default_cfg.reference_yaw_feedback_gain, 0.0)
+        self.assertAlmostEqual(default_cfg.reference_trim_gain, 0.8)
         enabled_cfg = replace(default_cfg, reference_speed_feedback_enabled=True)
         validate_3d_config(enabled_cfg)
         for bad in (
             replace(default_cfg, reference_speed_ema_tau_s=0.0),
             replace(default_cfg, reference_brake_gain=-0.1),
+            replace(default_cfg, reference_trim_gain=-0.1),
             replace(default_cfg, reference_min_brake_scale=-1.2),
             replace(default_cfg, reference_min_brake_scale=0.5),
             replace(default_cfg, reference_yaw_feedback_gain=-0.1),
@@ -649,6 +652,8 @@ class P0P1TrainingFixesTest(unittest.TestCase):
             )
             self.assertTrue(teacher_t.reference_speed_feedback_enabled)
             self.assertFalse(student_t.reference_speed_feedback_enabled)
+            self.assertEqual(teacher_t.reference_yaw_feedback_gain, 0.0)
+            self.assertAlmostEqual(teacher_t.reference_trim_gain, 0.8)
             self.assertAlmostEqual(student_t.terminate_lateral_drift_m, 0.50)
 
             pargs = ppo_script.parse_args(

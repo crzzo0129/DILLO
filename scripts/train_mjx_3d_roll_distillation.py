@@ -171,9 +171,10 @@ def parse_args(argv=None):
                         help="enable closed-loop heading-speed and yaw-rate feedback on the CEM reference teacher")
     parser.add_argument("--reference-brake-gain", type=float, default=3.2)
     parser.add_argument("--reference-accel-gain", type=float, default=3.0)
+    parser.add_argument("--reference-trim-gain", type=float, default=0.8)
     parser.add_argument("--reference-min-brake-scale", type=float, default=-0.10)
     parser.add_argument("--reference-speed-ema-tau-s", type=float, default=0.06)
-    parser.add_argument("--reference-yaw-feedback-gain", type=float, default=0.45)
+    parser.add_argument("--reference-yaw-feedback-gain", type=float, default=0.0)
     parser.add_argument("--save-every", type=int, default=0,
                         help="save intermediate action-only checkpoints every N DAgger updates")
     parser.add_argument("--deceleration-recipe", action="store_true",
@@ -364,6 +365,8 @@ def parse_args(argv=None):
         parser.error("--terminate-lateral-drift-m must be finite and positive")
     if args.save_every < 0:
         parser.error("--save-every must be nonnegative")
+    if not math.isfinite(args.reference_trim_gain) or args.reference_trim_gain < 0.0:
+        parser.error("--reference-trim-gain must be finite and nonnegative")
     if args.teacher_source is None:
         args.teacher_source = "privileged" if args.teacher is not None else "cem"
     if args.controller is None:
@@ -609,8 +612,9 @@ def _task(
             reference_speed_ema_tau_s=args.reference_speed_ema_tau_s,
             reference_brake_gain=args.reference_brake_gain,
             reference_accel_gain=args.reference_accel_gain,
+            reference_trim_gain=getattr(args, "reference_trim_gain", 0.8),
             reference_min_brake_scale=args.reference_min_brake_scale,
-            reference_yaw_feedback_gain=args.reference_yaw_feedback_gain,
+            reference_yaw_feedback_gain=getattr(args, "reference_yaw_feedback_gain", 0.0),
         )
     return task
 
