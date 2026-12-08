@@ -12,7 +12,7 @@ import time
 import mujoco
 import numpy as np
 
-from curl_robot_2d.walking_cem import BOUNDS, MODEL_PATH, GaitParameters, SineWalkingController, rollout
+from dillo.walking_cem import BOUNDS, MODEL_PATH, GaitParameters, SineWalkingController, rollout
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_POLICY = PROJECT_ROOT / "assets/controllers/walk_cem.json"

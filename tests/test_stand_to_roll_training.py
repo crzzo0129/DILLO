@@ -6,13 +6,13 @@ import unittest
 
 import numpy as np
 
-from curl_robot_2d_mjx.config_stand_to_roll import (
+from dillo_mjx.config_stand_to_roll import (
     STAND_TO_ROLL_CURRICULUM_STAGES,
     StandToRollConfig,
     stand_to_roll_curriculum_config,
     validate_stand_to_roll_config,
 )
-from curl_robot_2d_mjx.stand_to_roll_training import (
+from dillo_mjx.stand_to_roll_training import (
     action_center_and_scale,
     build_cem_bc_dataset,
     initialize_ppo_actor_from_bc,

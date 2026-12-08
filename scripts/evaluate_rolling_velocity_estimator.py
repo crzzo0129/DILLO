@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from curl_robot_2d_mjx.rolling_velocity_estimator import RollingVelocityEstimator, prepare_dataset
+from dillo_mjx.rolling_velocity_estimator import RollingVelocityEstimator, prepare_dataset
 from scripts.train_rolling_velocity_estimator import evaluate
 
 

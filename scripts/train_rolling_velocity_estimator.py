@@ -13,7 +13,7 @@ import time
 
 import numpy as np
 
-from curl_robot_2d_mjx.rolling_velocity_estimator import (
+from dillo_mjx.rolling_velocity_estimator import (
     EstimatorConfig, OUTPUT_NAMES, RollingVelocityEstimator, prepare_dataset,
     regression_metrics, save_estimator, split_episodes,
 )

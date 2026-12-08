@@ -19,14 +19,14 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import mujoco
 import numpy as np
 
-from curl_robot_2d.model_3d import JOINT_NAMES_3D
-from curl_robot_2d.parameters import PUPPER_ORIGINAL_SHELL_60_PARAMETERS as GEOMETRY
-from curl_robot_2d_mjx.cem_reference import (
+from dillo.model_3d import JOINT_NAMES_3D
+from dillo.parameters import PUPPER_ORIGINAL_SHELL_60_PARAMETERS as GEOMETRY
+from dillo_mjx.cem_reference import (
     CEMReferenceGeometry, advance_oscillator, load_cem_reference, reference_action,
 )
-from curl_robot_2d_mjx.config_3d import Rolling3DConfig, physics_profile_3d
-from curl_robot_2d_mjx.steering_calibration import text_sha256
-from curl_robot_2d_mjx.environment_3d import (
+from dillo_mjx.config_3d import Rolling3DConfig, physics_profile_3d
+from dillo_mjx.steering_calibration import text_sha256
+from dillo_mjx.environment_3d import (
     apply_physics_options_3d, disable_rollingquad_self_collision_3d,
     duplicate_planar_action_3d, forward_command_to_target_scale_3d,
     model_path_3d, reference_startup_scale_3d, rolling_target_ctrl_3d,
@@ -169,12 +169,12 @@ def main():
         (args.out/'provenance.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
         run_jobs([(float(v), float(a), 3., 0, 0., None) for v in SPEEDS for a in amplitudes], args.out/'scan.json', args.workers)
     elif args.stage == 'fit':
-        from curl_robot_2d_mjx.steering_calibration import fit_calibration
+        from dillo_mjx.steering_calibration import fit_calibration
         payload = fit_calibration(json.loads((args.out/'scan.json').read_text()), json.loads((args.out/'provenance.json').read_text()))
         (args.out/'calibration.json').write_text(json.dumps(payload, indent=2), encoding='utf-8')
         print(json.dumps(payload, indent=2))
     elif args.stage in ('validate', 'baseline', 'switch'):
-        from curl_robot_2d_mjx.steering_calibration import calibrated_steering_amplitude
+        from dillo_mjx.steering_calibration import calibrated_steering_amplitude
         table = json.loads((args.out/'calibration.json').read_text())
         jobs = []
         # Unseen speeds/targets, different takeover phases, and small reset noise.

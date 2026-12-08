@@ -7,12 +7,12 @@ import unittest
 
 import numpy as np
 
-from curl_robot_2d_mjx.steering_calibration import (
+from dillo_mjx.steering_calibration import (
     calibrated_steering_amplitude, calibrated_steering_prior, load_steering_calibration,
     text_sha256,
 )
-from curl_robot_2d_mjx.environment_3d import rolling_axis_stability_tilt_3d, model_path_3d
-from curl_robot_2d_mjx.cem_reference import load_cem_reference
+from dillo_mjx.environment_3d import rolling_axis_stability_tilt_3d, model_path_3d
+from dillo_mjx.cem_reference import load_cem_reference
 from scripts.calibrate_cem_steering import TASK, CONTROLLER
 
 ASSET = Path(__file__).resolve().parents[1] / 'assets/controllers/rollingquad_abd10_high_speed_steering_v1.json'

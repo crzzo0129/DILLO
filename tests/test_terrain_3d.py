@@ -7,7 +7,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from curl_robot_2d_mjx.terrain_3d import (
+from dillo_mjx.terrain_3d import (
     SlopeTerrainConfig,
     column_centers_x,
     flat_hfield_data_3d,
@@ -22,7 +22,7 @@ from curl_robot_2d_mjx.terrain_3d import (
     terrain_surface_z_at,
     validate_slope_terrain_config,
 )
-from curl_robot_2d_mjx.config_3d import Rolling3DConfig, validate_3d_config
+from dillo_mjx.config_3d import Rolling3DConfig, validate_3d_config
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -172,7 +172,7 @@ class SlopeTerrainHfieldTest(unittest.TestCase):
 
 class SlopeTerrainMjcfBakeTest(unittest.TestCase):
     def test_bake_compiles_and_keeps_self_collision_contract(self):
-        from curl_robot_2d_mjx.environment_3d import (
+        from dillo_mjx.environment_3d import (
             validate_rollingquad_self_collision_contract_3d,
         )
 
@@ -208,7 +208,7 @@ class SlopeTerrainMjcfBakeTest(unittest.TestCase):
 
 class SlopeTerrainCommittedModelTest(unittest.TestCase):
     def test_primitive_abd10_terrain_model_validates_and_writes_hfield(self):
-        from curl_robot_2d_mjx.environment_3d import (
+        from dillo_mjx.environment_3d import (
             terrain_model_path_3d,
             validate_rollingquad_self_collision_contract_3d,
         )
@@ -239,7 +239,7 @@ class SlopeTerrainCommittedModelTest(unittest.TestCase):
 
 class SlopeCurriculumTest(unittest.TestCase):
     def test_slope_v1_stage_enables_terrain_and_keeps_flat_base(self):
-        from curl_robot_2d_mjx.curriculum_3d import curriculum_stages_3d
+        from dillo_mjx.curriculum_3d import curriculum_stages_3d
 
         stages = curriculum_stages_3d("slope_v1")
         self.assertEqual(len(stages), 1)
@@ -255,7 +255,7 @@ class SlopeCurriculumTest(unittest.TestCase):
         validate_slope_terrain_config(slope_terrain_config_from_task(task))
 
     def test_slope_v2_expands_slope_magnitude(self):
-        from curl_robot_2d_mjx.curriculum_3d import curriculum_stages_3d
+        from dillo_mjx.curriculum_3d import curriculum_stages_3d
 
         stages = curriculum_stages_3d("slope_v2")
         self.assertEqual([s.name for s in stages], [

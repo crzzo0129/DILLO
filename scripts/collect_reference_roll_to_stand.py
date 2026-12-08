@@ -13,15 +13,15 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from curl_robot_2d.model_3d import JOINT_NAMES_3D
-from curl_robot_2d.parameters import PUPPER_ORIGINAL_SHELL_60_PARAMETERS
-from curl_robot_2d_mjx.cem_reference import advance_oscillator, load_cem_reference
-from curl_robot_2d_mjx.config_transition_3d import (
+from dillo.model_3d import JOINT_NAMES_3D
+from dillo.parameters import PUPPER_ORIGINAL_SHELL_60_PARAMETERS
+from dillo_mjx.cem_reference import advance_oscillator, load_cem_reference
+from dillo_mjx.config_transition_3d import (
     Transition3DConfig, transition_curriculum_config_3d,
     transition_physics_profile_3d,
 )
-from curl_robot_2d_mjx.environment_3d import model_path_3d
-from curl_robot_2d_mjx.transition_initialization_3d import save_roll_snapshots_3d
+from dillo_mjx.environment_3d import model_path_3d
+from dillo_mjx.transition_initialization_3d import save_roll_snapshots_3d
 from scripts.evaluate_3d_symmetric_cem_reference import activate_planar_geometry
 from scripts.run_handcrafted_roll_to_stand import MODEL, REFERENCE, near_target
 from scripts.view_3d_cem_reference import _target_for_phase

@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jp
 import numpy as np
 
-from curl_robot_2d_mjx.distillation_execution import (
+from dillo_mjx.distillation_execution import (
     BatchExecution, make_reset_finished_rollouts,
 )
 

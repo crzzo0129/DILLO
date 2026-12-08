@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import zipfile
 
-from scripts.run_rolling_low_speed_recovery import distill_command, run, write_json
+from dillo_mjx.rolling_launcher_utils import distill_command, run, write_json
 
 
 def choose_episodes(report):

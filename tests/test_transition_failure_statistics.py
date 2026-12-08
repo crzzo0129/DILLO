@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from curl_robot_2d_mjx.failure_transition_3d import (
+from dillo_mjx.failure_transition_3d import (
     TRANSITION_FAILURE_CAUSE_NAMES_3D,
     transition_failure_breakdown_3d,
     transition_failure_causes_3d,

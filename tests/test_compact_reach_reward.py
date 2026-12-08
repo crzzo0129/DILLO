@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
-from curl_robot_2d_mjx.compact_startup_3d import (
+from dillo_mjx.compact_startup_3d import (
     CompactReachConfig, CompactStartupConfig, compact_potential,
     compact_reach_pose_reward, COMPACT_REACH_CONTRACT,
 )

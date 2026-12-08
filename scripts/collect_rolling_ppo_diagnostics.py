@@ -38,22 +38,22 @@ def main():
             files.append((path, f"run/{name}"))
     for name in ("scripts/train_mjx_3d_roll_student_dr_ppo.py",
                  "scripts/train_mjx_3d_roll_distillation.py",
-                 "curl_robot_2d_mjx/environment_3d.py",
-                 "curl_robot_2d_mjx/environment_rolling_student_dr_3d.py",
-                 "curl_robot_2d_mjx/wrappers_rolling_student_dr_3d.py",
-                 "curl_robot_2d_mjx/rolling_student_snapshot_pool.py",
-                 "curl_robot_2d_mjx/rolling_speed_tracking.py",
-                 "curl_robot_2d_mjx/rolling_ppo_gradient_diagnostics.py",
+                 "dillo_mjx/environment_3d.py",
+                 "dillo_mjx/environment_rolling_student_dr_3d.py",
+                 "dillo_mjx/wrappers_rolling_student_dr_3d.py",
+                 "dillo_mjx/rolling_student_snapshot_pool.py",
+                 "dillo_mjx/rolling_speed_tracking.py",
+                 "dillo_mjx/rolling_ppo_gradient_diagnostics.py",
                  "scripts/run_rolling_speed_fast.py",
                  "scripts/collect_rolling_handoff_bank.py",
-                 "scripts/run_rolling_handoff_tracking.py",
+                 "dillo_mjx/rolling_launcher_utils.py",
                  "scripts/rolling_handoff.py",
                  "scripts/simulate_rolling_policy_sequence.py",
-                 "curl_robot_2d_mjx/rolling_student_dr_ppo_3d.py",
-                 "curl_robot_2d_mjx/rolling_ppo_diagnostics.py",
-                 "curl_robot_2d_mjx/reward_3d.py",
-                 "curl_robot_2d_mjx/config_3d.py",
-                 "curl_robot_2d_mjx/steering_calibration.py", "requirements-mjx.txt"):
+                 "dillo_mjx/rolling_student_dr_ppo_3d.py",
+                 "dillo_mjx/rolling_ppo_diagnostics.py",
+                 "dillo_mjx/reward_3d.py",
+                 "dillo_mjx/config_3d.py",
+                 "dillo_mjx/steering_calibration.py", "requirements-mjx.txt"):
         path = project / name
         if path.is_file():
             files.append((path, f"source/{name}"))

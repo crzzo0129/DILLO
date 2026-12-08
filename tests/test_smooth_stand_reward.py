@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from curl_robot_2d_mjx.reward_transition_3d import (
+from dillo_mjx.reward_transition_3d import (
     Transition3DRewardConfig, reward_terms_roll_to_stand_3d,
     smooth_stand_reward_config_3d,
     smooth_deploy_reward_config_3d, deploy_window_fraction_3d,

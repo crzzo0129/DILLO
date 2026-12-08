@@ -1,4 +1,4 @@
-"""CPU-only checks; run from the curl_robot_2d repository root."""
+"""CPU-only checks; run from the dillo repository root."""
 import math
 from pathlib import Path
 import unittest

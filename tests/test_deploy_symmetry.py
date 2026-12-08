@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from scripts.deploy_symmetry import (
+from dillo_mjx.deploy_symmetry import (
     bind_ppo_loss,
     consistency_statistics,
     make_symmetry_loss,

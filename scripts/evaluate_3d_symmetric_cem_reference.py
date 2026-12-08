@@ -10,25 +10,25 @@ from pathlib import Path
 
 import numpy as np
 
-from curl_robot_2d.model_3d import JOINT_NAMES_3D
-from curl_robot_2d.parameters import (
+from dillo.model_3d import JOINT_NAMES_3D
+from dillo.parameters import (
     FIXED_PARAMETERS,
     PUPPER_ORIGINAL_SHELL_60_PARAMETERS,
     REAL_GEOMETRY_PARAMETERS,
     FixedParameters,
 )
-from curl_robot_2d_mjx.cem_reference import (
+from dillo_mjx.cem_reference import (
     CEMReferenceConfig,
     advance_oscillator,
     load_cem_reference,
     wrapped_phase_error,
 )
-from curl_robot_2d_mjx.config_3d import (
+from dillo_mjx.config_3d import (
     PHYSICS_PROFILE_NAMES_3D,
     Rolling3DConfig,
     physics_profile_3d,
 )
-from curl_robot_2d_mjx.environment_3d import (
+from dillo_mjx.environment_3d import (
     DEFAULT_3D_CEM_CONTROLLER,
     ROLLINGQUAD_2_MODEL_PATH_3D,
     apply_physics_options_3d,

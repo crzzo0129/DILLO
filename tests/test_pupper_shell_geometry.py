@@ -2,13 +2,13 @@ from dataclasses import replace
 import math
 import unittest
 
-from curl_robot_2d.pupper_shell_geometry import (
+from dillo.pupper_shell_geometry import (
     PupperShellDesign,
     solve_compact_geometry,
 )
-from curl_robot_2d.pupper_shell_model import build_pupper_shell_mjcf
-from curl_robot_2d.model import build_mjcf
-from curl_robot_2d.parameters import PUPPER_ORIGINAL_SHELL_PARAMETERS
+from dillo.pupper_shell_model import build_pupper_shell_mjcf
+from dillo.model import build_mjcf
+from dillo.parameters import PUPPER_ORIGINAL_SHELL_PARAMETERS
 import mujoco
 
 

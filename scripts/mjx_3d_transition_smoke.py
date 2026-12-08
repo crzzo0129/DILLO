@@ -7,15 +7,15 @@ import json
 import time
 from pathlib import Path
 
-from curl_robot_2d_mjx.config_transition_3d import (
+from dillo_mjx.config_transition_3d import (
     TRANSITION_CURRICULUM_STAGE_NAMES_3D,
     TRANSITION_PHYSICS_PROFILE_NAMES_3D,
     Transition3DConfig,
     transition_curriculum_config_3d,
     transition_physics_profile_3d,
 )
-from curl_robot_2d_mjx.runtime import configure_cloud_runtime, describe_runtime
-from curl_robot_2d_mjx.transition_snapshot_cli_3d import (
+from dillo_mjx.runtime import configure_cloud_runtime, describe_runtime
+from dillo_mjx.transition_snapshot_cli_3d import (
     add_cycle_selection_arguments, apply_cycle_selection_arguments,
 )
 
@@ -70,8 +70,8 @@ def main(argv=None) -> None:
                             mujoco_gl=args.mujoco_gl, verbose=True)
     import jax
     import jax.numpy as jp
-    from curl_robot_2d_mjx.environment_transition_3d import make_brax_transition_env_3d
-    from curl_robot_2d_mjx.wrappers_transition_3d import wrap_transition_3d
+    from dillo_mjx.environment_transition_3d import make_brax_transition_env_3d
+    from dillo_mjx.wrappers_transition_3d import wrap_transition_3d
     base_env = make_brax_transition_env_3d(task, seed=args.seed)
     env = wrap_transition_3d(base_env, task.episode_length)
     keys = jax.random.split(jax.random.PRNGKey(args.seed), args.batch_size)

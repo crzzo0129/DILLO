@@ -1,9 +1,9 @@
 import unittest
 from dataclasses import replace
 import numpy as np
-from curl_robot_2d_mjx.config_transition_3d import Transition3DConfig, validate_transition_config_3d
-from curl_robot_2d_mjx.transition_robustness_3d import horizontal_push_force
-from curl_robot_2d_mjx.reward_transition_3d import guided_hold_reward_config_3d, guided_hold_robust_reward_config_3d
+from dillo_mjx.config_transition_3d import Transition3DConfig, validate_transition_config_3d
+from dillo_mjx.transition_robustness_3d import horizontal_push_force
+from dillo_mjx.reward_transition_3d import guided_hold_reward_config_3d, guided_hold_robust_reward_config_3d
 from scripts.train_mjx_3d_transition_ppo import parse_args, build_task
 from tests import test_smooth_stand_reward as reward_tests
 

@@ -11,18 +11,18 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-from curl_robot_2d_mjx.config_3d import (
+from dillo_mjx.config_3d import (
     GEOMETRY_NAMES_3D,
     PHYSICS_PROFILE_NAMES_3D,
     Rolling3DConfig,
     physics_profile_3d,
 )
-from curl_robot_2d_mjx.environment_3d import (
+from dillo_mjx.environment_3d import (
     apply_physics_options_3d,
     geometry_parameters_3d,
     model_path_3d,
 )
-from curl_robot_2d_mjx.runtime import select_mujoco_gl_backend
+from dillo_mjx.runtime import select_mujoco_gl_backend
 
 
 FAILURE_METRICS = (

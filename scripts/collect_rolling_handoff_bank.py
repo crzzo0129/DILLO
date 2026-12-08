@@ -23,7 +23,7 @@ def main():
     for name in ('startup', 'rolling', 'stop', 'xml'):
         if not getattr(args, name).is_file(): p.error('Missing ' + name)
     from scripts.simulate_rolling_policy_sequence import run, effective_action
-    from curl_robot_2d_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D
+    from dillo_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D
     policy = json.loads(args.rolling.read_text())
     if (not np.isclose(policy['kp'],5.) or not np.isclose(policy['kd'],.1)
             or not np.allclose(policy.get('kps',[5.]*12),5.)

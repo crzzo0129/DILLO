@@ -1,6 +1,6 @@
 import unittest
 import numpy as np
-from curl_robot_2d_mjx.transition_console import summarize_raw_evaluation
+from dillo_mjx.transition_console import summarize_raw_evaluation
 
 
 class RawEvaluationSummaryTests(unittest.TestCase):

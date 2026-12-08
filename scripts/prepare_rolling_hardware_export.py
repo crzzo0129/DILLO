@@ -21,7 +21,7 @@ from scripts.export_rtneural import (
     _activation, _array, _dense_layers, _field, _load_checkpoint,
     _run_layers, _split_params, convert,
 )
-from curl_robot_2d_mjx.deployment_rolling_3d import HARDWARE_CONTROLLER_JOINT_NAMES_3D
+from dillo_mjx.deployment_rolling_3d import HARDWARE_CONTROLLER_JOINT_NAMES_3D
 
 
 def read_json(path):

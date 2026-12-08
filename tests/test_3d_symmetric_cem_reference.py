@@ -3,16 +3,16 @@ import unittest
 
 import numpy as np
 
-from curl_robot_2d.parameters import (
+from dillo.parameters import (
     FIXED_PARAMETERS,
     PUPPER_ORIGINAL_SHELL_60_PARAMETERS,
 )
-from curl_robot_2d_mjx.cem_reference import (
+from dillo_mjx.cem_reference import (
     CEMReferenceGeometry,
     load_cem_reference,
     reference_action,
 )
-from curl_robot_2d_mjx.environment_3d import (
+from dillo_mjx.environment_3d import (
     PLANAR_ACTION_SCALES,
     duplicate_planar_action_3d,
 )

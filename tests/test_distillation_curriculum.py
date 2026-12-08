@@ -4,12 +4,12 @@ import unittest
 import tempfile
 import numpy as np
 
-from curl_robot_2d_mjx.distillation_curriculum import (
+from dillo_mjx.distillation_curriculum import (
     continuation_decision, low_speed_snapshot_indices,
 )
-from scripts.run_rolling_low_speed_recovery import distill_command, ppo_command
+from dillo_mjx.rolling_launcher_utils import distill_command, ppo_command
 from pathlib import Path
-from curl_robot_2d_mjx.distillation_eval_snapshots import (
+from dillo_mjx.distillation_eval_snapshots import (
     evaluation_environment_seed, save_snapshot_arrays, load_snapshot_arrays,
 )
 

@@ -4,18 +4,18 @@ import unittest
 import mujoco
 import numpy as np
 
-from curl_robot_2d_mjx.config_walking_3d import (
+from dillo_mjx.config_walking_3d import (
     ROLLINGQUAD_2_FOOT_RADIUS_M,
     ROLLINGQUAD_2_STAND_ROOT_HEIGHT_M,
     WALKING_GEOMETRY_NAMES_3D,
     Walking3DConfig,
     walking_geometry_config_3d,
 )
-from curl_robot_2d_mjx.environment_3d import (
+from dillo_mjx.environment_3d import (
     ROLLINGQUAD_2_MODEL_PATH_3D,
     model_path_3d,
 )
-from curl_robot_2d_mjx.environment_walking_3d import (
+from dillo_mjx.environment_walking_3d import (
     WALKING_JOINT_NAMES_3D,
     validate_walking_morphology_3d,
 )

@@ -5,7 +5,7 @@ from pathlib import Path
 from dataclasses import asdict
 
 from scripts.train_mjx_3d_transition_ppo import build_task, parse_args
-from curl_robot_2d_mjx.reference_bank_contract_3d import validate_reference_split
+from dillo_mjx.reference_bank_contract_3d import validate_reference_split
 
 
 class PhaseWindowBankTests(unittest.TestCase):

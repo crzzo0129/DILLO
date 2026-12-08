@@ -6,16 +6,16 @@ from pathlib import Path
 
 import numpy as np
 
-from curl_robot_2d_mjx.deployment_rolling_3d import (
+from dillo_mjx.deployment_rolling_3d import (
     ROLLING_EFFECTIVE_ACTION_INDICES_3D,
 )
-from curl_robot_2d_mjx.rolling_student_dr_ppo_3d import (
+from dillo_mjx.rolling_student_dr_ppo_3d import (
     controller_student_output_layer_name_3d,
     expand_ppo_actor_to_controller_3d,
     initialize_ppo_actor_from_student_3d,
     tanh_normal_scale_logit_3d,
 )
-from curl_robot_2d_mjx.wrappers_rolling_student_dr_3d import (
+from dillo_mjx.wrappers_rolling_student_dr_3d import (
     select_reset_lanes_rolling_3d,
 )
 from scripts import train_mjx_3d_roll_student_dr_ppo

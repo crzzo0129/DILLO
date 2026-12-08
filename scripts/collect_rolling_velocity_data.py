@@ -21,12 +21,12 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import mujoco
 import numpy as np
 
-from curl_robot_2d_mjx.cem_reference import load_cem_reference
-from curl_robot_2d_mjx.deployment_rolling_3d import (
+from dillo_mjx.cem_reference import load_cem_reference
+from dillo_mjx.deployment_rolling_3d import (
     CONTROLLER_JOINT_NAMES_3D, ROLLING_EFFECTIVE_ACTION_INDICES_3D,
     rolling_deploy_frame_3d,
 )
-from curl_robot_2d_mjx.environment_3d import (
+from dillo_mjx.environment_3d import (
     FORWARD_COMMAND_LOOKUP_SPEEDS_M_S, forward_command_to_target_scale_3d,
     steering_prior_3d,
 )
@@ -71,7 +71,7 @@ def make_command_schedule(settings, rng, calibration=None):
             differential_scale=settings["turn_differential_scale"],
         )[:, 0]
     else:
-        from curl_robot_2d_mjx.steering_calibration import calibrated_steering_amplitude
+        from dillo_mjx.steering_calibration import calibrated_steering_amplitude
         steering = calibrated_steering_amplitude(np, calibration, speeds, turns)
     return [dict(start_step=i * interval, speed_command=float(speeds[i]),
                  turn_command=float(turns[i]), target_scale=float(scales[i]),

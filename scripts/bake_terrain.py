@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from curl_robot_2d_mjx.terrain_3d import (
+from dillo_mjx.terrain_3d import (
     SlopeTerrainConfig,
     inject_hfield_into_mjcf,
 )

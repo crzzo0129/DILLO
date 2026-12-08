@@ -24,10 +24,10 @@ def main():
         parser.error("BC normalizer differs from student training")
     if args.out.exists():
         parser.error("Output already exists; choose a new --out")
-    from curl_robot_2d_mjx.config_stand_to_roll import StandToRollConfig
-    from curl_robot_2d_mjx.stand_to_roll_training import action_center_and_scale, BC_CONTRACT_VERSION
-    from curl_robot_2d_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D, HARDWARE_CONTROLLER_JOINT_NAMES_3D
-    from curl_robot_2d_mjx.environment_3d import model_path_3d
+    from dillo_mjx.config_stand_to_roll import StandToRollConfig
+    from dillo_mjx.stand_to_roll_training import action_center_and_scale, BC_CONTRACT_VERSION
+    from dillo_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D, HARDWARE_CONTROLLER_JOINT_NAMES_3D
+    from dillo_mjx.environment_3d import model_path_3d
     import mujoco
 
     task = StandToRollConfig(**source["task"])

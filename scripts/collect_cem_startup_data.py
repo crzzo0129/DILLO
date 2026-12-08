@@ -26,19 +26,19 @@ def main():
     import mujoco
     from scripts.collect_cem_cycle_data import DEFAULT_CONTROLLER
     from scripts import evaluate_3d_symmetric_cem_reference as bridge
-    from curl_robot_2d_mjx.cem_reference import load_cem_reference
-    from curl_robot_2d_mjx.config_stand_to_roll import StandToRollConfig
-    from curl_robot_2d_mjx.config_3d import Rolling3DConfig, physics_profile_3d
-    from curl_robot_2d_mjx.environment_3d import (
+    from dillo_mjx.cem_reference import load_cem_reference
+    from dillo_mjx.config_stand_to_roll import StandToRollConfig
+    from dillo_mjx.config_3d import Rolling3DConfig, physics_profile_3d
+    from dillo_mjx.environment_3d import (
         model_path_3d, apply_physics_options_3d, disable_rollingquad_self_collision_3d,
         geometry_parameters_3d,
     )
-    from curl_robot_2d_mjx.deployment_rolling_3d import (
+    from dillo_mjx.deployment_rolling_3d import (
         CONTROLLER_JOINT_NAMES_3D, initial_rolling_deploy_history_3d,
         push_rolling_deploy_frame_3d, rolling_deploy_frame_3d,
     )
-    from curl_robot_2d_mjx.stand_to_roll_training import action_center_and_scale
-    from curl_robot_2d_mjx.reset_grounding import make_floor_clearance
+    from dillo_mjx.stand_to_roll_training import action_center_and_scale
+    from dillo_mjx.reset_grounding import make_floor_clearance
 
     task = StandToRollConfig(reset_velocity_noise_rad_s=0.0)
     model = mujoco.MjModel.from_xml_path(str(model_path_3d(task.geometry)))

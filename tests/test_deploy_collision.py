@@ -7,8 +7,8 @@ import xml.etree.ElementTree as ET
 import mujoco
 import numpy as np
 
-from scripts.deploy_collision import audit_foot_sphere_model, foot_sphere_only_xml
-from scripts.deploy_terrain import RoughTerrainConfig, inject_heightfield, reference_terrain_data
+from dillo_mjx.deploy_collision import audit_foot_sphere_model, foot_sphere_only_xml
+from dillo_mjx.deploy_terrain import RoughTerrainConfig, inject_heightfield, reference_terrain_data
 
 
 LEGS = ("front_left", "front_right", "rear_left", "rear_right")

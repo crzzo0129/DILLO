@@ -5,16 +5,16 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
-from curl_robot_2d_mjx.config_transition_3d import transition_curriculum_config_3d
-from curl_robot_2d_mjx.transition_snapshot_cli_3d import (
+from dillo_mjx.config_transition_3d import transition_curriculum_config_3d
+from dillo_mjx.transition_snapshot_cli_3d import (
     add_cycle_selection_arguments, apply_cycle_selection_arguments,
 )
 
 
 def inspect_bank(path, task, *, require_coverage=True):
     import mujoco
-    from curl_robot_2d_mjx.environment_3d import model_path_3d
-    from curl_robot_2d_mjx.transition_initialization_3d import load_roll_snapshots_3d
+    from dillo_mjx.environment_3d import model_path_3d
+    from dillo_mjx.transition_initialization_3d import load_roll_snapshots_3d
     model = mujoco.MjModel.from_xml_path(str(model_path_3d(task.geometry)))
     _, report = load_roll_snapshots_3d(path, model, task, return_report=True,
                                       require_coverage=require_coverage)

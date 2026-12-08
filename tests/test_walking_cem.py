@@ -6,7 +6,7 @@ import unittest
 import mujoco
 import numpy as np
 
-from curl_robot_2d.walking_cem import MODEL_PATH, GaitParameters, SineWalkingController, rollout
+from dillo.walking_cem import MODEL_PATH, GaitParameters, SineWalkingController, rollout
 from scripts.walk_cem import DEFAULT_POLICY, load_policy, save_json
 
 

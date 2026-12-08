@@ -6,15 +6,15 @@ import unittest
 
 import numpy as np
 
-from curl_robot_2d_mjx.config_transition_3d import (
+from dillo_mjx.config_transition_3d import (
     Transition3DConfig, validate_transition_config_3d,
 )
-from curl_robot_2d_mjx.deployment_transition_3d import (
+from dillo_mjx.deployment_transition_3d import (
     initial_transition_history_3d, transition_controller_frame_3d,
     push_transition_frame_3d, transition_controller_metadata_3d,
 )
-from curl_robot_2d_mjx.environment_transition_3d import TRANSITION_MODEL_PATH_3D
-from curl_robot_2d_mjx.transition_initialization_3d import transition_target_ctrl_3d
+from dillo_mjx.environment_transition_3d import TRANSITION_MODEL_PATH_3D
+from dillo_mjx.transition_initialization_3d import transition_target_ctrl_3d
 from scripts.export_transition_rtneural import convert_transition
 from scripts.export_rtneural import _activation, _run_layers
 

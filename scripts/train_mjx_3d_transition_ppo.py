@@ -11,9 +11,9 @@ from pathlib import Path
 import time
 
 import numpy as np
-from curl_robot_2d_mjx.transition_console import format_transition_eval, summarize_raw_evaluation
+from dillo_mjx.transition_console import format_transition_eval, summarize_raw_evaluation
 
-from curl_robot_2d_mjx.config_transition_3d import (
+from dillo_mjx.config_transition_3d import (
     TRANSITION_ACTOR_OBSERVATION_SIZE_3D,
     TRANSITION_CRITIC_OBSERVATION_SIZE_3D,
     TRANSITION_CURRICULUM_STAGE_NAMES_3D,
@@ -23,7 +23,7 @@ from curl_robot_2d_mjx.config_transition_3d import (
     transition_curriculum_config_3d,
     transition_physics_profile_3d,
 )
-from curl_robot_2d_mjx.reward_transition_3d import (
+from dillo_mjx.reward_transition_3d import (
     Transition3DRewardConfig, smooth_stand_reward_config_3d,
     smooth_deploy_reward_config_3d,
     smooth_deploy_v3_reward_config_3d,
@@ -31,20 +31,20 @@ from curl_robot_2d_mjx.reward_transition_3d import (
     guided_landing_reward_config_3d,
     guided_hold_reward_config_3d, guided_hold_robust_reward_config_3d,
 )
-from curl_robot_2d_mjx.failure_transition_3d import (
+from dillo_mjx.failure_transition_3d import (
     TRANSITION_FAILURE_CAUSE_NAMES_3D,
     transition_failure_breakdown_3d,
     transition_failure_mode_breakdown_3d,
     transition_source_breakdown_3d,
 )
-from curl_robot_2d_mjx.runtime import configure_cloud_runtime, describe_runtime
-from curl_robot_2d_mjx.transition_domain_randomization_3d import DR_RANGES
-from curl_robot_2d_mjx.training_transition_3d import (
+from dillo_mjx.runtime import configure_cloud_runtime, describe_runtime
+from dillo_mjx.transition_domain_randomization_3d import DR_RANGES
+from dillo_mjx.training_transition_3d import (
     TRANSITION_INITIAL_POLICY_STD, TRANSITION_TRAINING_REVISION,
     initialize_transition_actor, transition_scale_logit, transition_curriculum_acceptance,
     resolve_transition_checkpoint,
 )
-from curl_robot_2d_mjx.transition_snapshot_cli_3d import (
+from dillo_mjx.transition_snapshot_cli_3d import (
     add_cycle_selection_arguments, apply_cycle_selection_arguments,
 )
 
@@ -494,7 +494,7 @@ def main(argv=None) -> None:
     if args.stage.startswith("brake_"):
         from scripts.inspect_transition_roll_snapshots import inspect_bank
         if task.dynamic_roll_to_stand and not args.eval_only:
-            from curl_robot_2d_mjx.reference_bank_contract_3d import validate_reference_split
+            from dillo_mjx.reference_bank_contract_3d import validate_reference_split
             payload["reference_split"] = validate_reference_split(
                 args.roll_snapshots, args.eval_roll_snapshots, task)
         payload["snapshot_selection"] = inspect_bank(args.roll_snapshots, task)
@@ -513,12 +513,12 @@ def main(argv=None) -> None:
     )
     from brax.io import model as model_io
 
-    from curl_robot_2d_mjx.environment_transition_3d import (
+    from dillo_mjx.environment_transition_3d import (
         make_brax_transition_env_3d,
     )
     if not args.eval_only:
         from brax.training.agents.ppo import train as ppo
-        from curl_robot_2d_mjx.wrappers_transition_3d import wrap_transition_3d
+        from dillo_mjx.wrappers_transition_3d import wrap_transition_3d
         if "wrap_env_fn" not in inspect.signature(ppo.train).parameters:
             raise SystemExit("Installed Brax must support wrap_env_fn for full Transition resets")
 
@@ -553,7 +553,7 @@ def main(argv=None) -> None:
     eval_env.fixed_snapshot_evaluation = args.preset == "finetune_1m"
     if eval_env.fixed_snapshot_evaluation:
         preset["eval_envs"] = int(eval_env.roll_snapshots["qpos"].shape[0])
-    from curl_robot_2d_mjx.deployment_transition_3d import transition_controller_metadata_3d
+    from dillo_mjx.deployment_transition_3d import transition_controller_metadata_3d
     (stage_out / "deployment_config.json").write_text(
         json.dumps(transition_controller_metadata_3d(eval_env.mj_model, task),
                    indent=2) + "\n", encoding="utf-8")

@@ -7,3 +7,7 @@ mujoco>=3.9,<4
 mujoco-mjx>=3.9,<4
 numpy>=1.26
 Pillow>=10
+optax>=0.2
+mediapy>=1.2
+imageio>=2.31
+imageio-ffmpeg>=0.4

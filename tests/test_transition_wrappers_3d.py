@@ -12,7 +12,7 @@ class TransitionWrapperTests(unittest.TestCase):
         import jax
         import jax.numpy as jp
         from brax.envs.base import Env, State
-        from curl_robot_2d_mjx.wrappers_transition_3d import wrap_transition_3d
+        from dillo_mjx.wrappers_transition_3d import wrap_transition_3d
 
         class Toy(Env):
             observation_size = {"state": 3}

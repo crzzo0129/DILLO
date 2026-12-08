@@ -20,24 +20,24 @@ from scripts.evaluate_3d_symmetric_cem_reference import (
     scaled_planar_target,
     startup_target_scale,
 )
-from curl_robot_2d.model_3d import JOINT_NAMES_3D
-from curl_robot_2d.parameters import (
+from dillo.model_3d import JOINT_NAMES_3D
+from dillo.parameters import (
     FIXED_PARAMETERS,
     PUPPER_ORIGINAL_SHELL_60_PARAMETERS,
     REAL_GEOMETRY_PARAMETERS,
 )
-from curl_robot_2d_mjx.cem_reference import (
+from dillo_mjx.cem_reference import (
     advance_oscillator,
     load_cem_reference,
     wrapped_phase_error,
 )
-from curl_robot_2d_mjx.config_3d import (
+from dillo_mjx.config_3d import (
     PHYSICS_PROFILE_NAMES_3D,
     Rolling3DConfig,
     physics_profile_3d,
 )
-from curl_robot_2d_mjx.environment_3d import apply_physics_options_3d
-from curl_robot_2d_mjx.startup_rolling_3d import (
+from dillo_mjx.environment_3d import apply_physics_options_3d
+from dillo_mjx.startup_rolling_3d import (
     add_stand_startup_arguments, reset_pose_arrays_3d, rolling_elapsed_3d,
     stand_startup_action_3d, with_stand_startup,
 )

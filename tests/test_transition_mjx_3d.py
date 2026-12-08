@@ -18,9 +18,9 @@ class TransitionMJXTest(unittest.TestCase):
         import mujoco
         from brax.training.acme import running_statistics
         from brax.training.agents.ppo import networks as ppo_networks
-        from curl_robot_2d_mjx.config_transition_3d import Transition3DConfig
-        from curl_robot_2d_mjx.deployment_transition_3d import transition_controller_metadata_3d
-        from curl_robot_2d_mjx.environment_transition_3d import TRANSITION_MODEL_PATH_3D
+        from dillo_mjx.config_transition_3d import Transition3DConfig
+        from dillo_mjx.deployment_transition_3d import transition_controller_metadata_3d
+        from dillo_mjx.environment_transition_3d import TRANSITION_MODEL_PATH_3D
         from scripts.train_mjx_3d_transition_ppo import make_transition_networks
         from scripts.export_transition_rtneural import convert_transition
         from scripts.export_rtneural import _activation, _dense_layers, _run_layers
@@ -115,9 +115,9 @@ class TransitionMJXTest(unittest.TestCase):
     def test_zero_action_reaches_ready_across_full_episode_resets(self):
         import jax
         import jax.numpy as jp
-        from curl_robot_2d_mjx.config_transition_3d import Transition3DConfig
-        from curl_robot_2d_mjx.environment_transition_3d import make_brax_transition_env_3d
-        from curl_robot_2d_mjx.wrappers_transition_3d import wrap_transition_3d
+        from dillo_mjx.config_transition_3d import Transition3DConfig
+        from dillo_mjx.environment_transition_3d import make_brax_transition_env_3d
+        from dillo_mjx.wrappers_transition_3d import wrap_transition_3d
         task = Transition3DConfig(observation_noise_enabled=False)
         env = wrap_transition_3d(make_brax_transition_env_3d(task), task.episode_length)
         state = jax.jit(env.reset)(jax.random.split(jax.random.PRNGKey(1), 2))
@@ -147,13 +147,13 @@ class TransitionMJXTest(unittest.TestCase):
     def test_reset_step_and_live_takeover(self):
         import jax
         import jax.numpy as jp
-        from curl_robot_2d_mjx.config_transition_3d import (
+        from dillo_mjx.config_transition_3d import (
             Transition3DConfig, TransitionMode3D,
         )
-        from curl_robot_2d_mjx.environment_transition_3d import (
+        from dillo_mjx.environment_transition_3d import (
             make_brax_transition_env_3d,
         )
-        from curl_robot_2d_mjx.transition_initialization_3d import walking_start_state_3d
+        from dillo_mjx.transition_initialization_3d import walking_start_state_3d
         task = Transition3DConfig(observation_noise_enabled=False)
         env = make_brax_transition_env_3d(task)
         state = jax.jit(env.reset)(jax.random.PRNGKey(1))
@@ -186,8 +186,8 @@ class TransitionMJXTest(unittest.TestCase):
     def test_privileged_velocity_never_enters_actor(self):
         import jax
         import jax.numpy as jp
-        from curl_robot_2d_mjx.config_transition_3d import Transition3DConfig
-        from curl_robot_2d_mjx.environment_transition_3d import make_brax_transition_env_3d
+        from dillo_mjx.config_transition_3d import Transition3DConfig
+        from dillo_mjx.environment_transition_3d import make_brax_transition_env_3d
         env = make_brax_transition_env_3d(Transition3DConfig(observation_noise_enabled=False))
         state = jax.jit(env.reset)(jax.random.PRNGKey(1))
         data = state.pipeline_state

@@ -4,12 +4,12 @@ import unittest
 import mujoco
 import numpy as np
 
-from curl_robot_2d.model_3d import (
+from dillo.model_3d import (
     FOOT_SITE_NAMES_3D,
     JOINT_NAMES_3D,
     build_mjcf_3d,
 )
-from curl_robot_2d.parameters import FIXED_PARAMETERS, REAL_GEOMETRY_PARAMETERS
+from dillo.parameters import FIXED_PARAMETERS, REAL_GEOMETRY_PARAMETERS
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]

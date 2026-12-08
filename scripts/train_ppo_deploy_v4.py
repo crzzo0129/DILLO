@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import sys
 
-from scripts import train_ppo_deploy_v2 as v2
+from dillo_mjx import walking_deploy_v2 as v2
 
 
 V4_DEFAULT_ARGUMENTS = (

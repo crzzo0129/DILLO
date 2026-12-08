@@ -44,7 +44,7 @@ def main():
     if args.out.exists() and any(args.out.iterdir()):
         parser.error("Output directory must be empty; choose a new --out")
 
-    from curl_robot_2d_mjx.runtime import configure_cloud_runtime
+    from dillo_mjx.runtime import configure_cloud_runtime
     configure_cloud_runtime(preallocate=False, mujoco_gl=args.mujoco_gl)
     import jax
     import jax.numpy as jp
@@ -52,9 +52,9 @@ def main():
     from brax.io import model as model_io
     from brax.training.agents.ppo import checkpoint as ppo_checkpoint
     from brax.training.agents.ppo import networks as ppo_networks
-    from curl_robot_2d_mjx.config_stand_to_roll import StandToRollConfig
-    from curl_robot_2d_mjx.environment_stand_to_roll_3d import make_stand_to_roll_env_3d
-    from curl_robot_2d_mjx.stand_to_roll_training import preprocess_observation
+    from dillo_mjx.config_stand_to_roll import StandToRollConfig
+    from dillo_mjx.environment_stand_to_roll_3d import make_stand_to_roll_env_3d
+    from dillo_mjx.stand_to_roll_training import preprocess_observation
 
     normalizer, _ = model_io.load_params(args.bc_params)
     def preprocess(obs, unused):
@@ -111,7 +111,7 @@ def main():
         return
     if args.load_eval:
         from dataclasses import asdict
-        from curl_robot_2d_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D
+        from dillo_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D
         print(f"Evaluating {args.episodes} episodes; torque cap={task.torque_hard_limit_nm} Nm "
               "(0 means original model limits). Compiling...", flush=True)
         state = jax.jit(jax.vmap(env.reset))(

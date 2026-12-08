@@ -7,7 +7,7 @@ import tempfile
 import mujoco
 import numpy as np
 
-from curl_robot_2d_mjx.deployment_rolling_3d import (
+from dillo_mjx.deployment_rolling_3d import (
     CONTROLLER_JOINT_NAMES_3D,
     HARDWARE_CONTROLLER_JOINT_NAMES_3D,
     HARDWARE_IMU_PUBLISH_FREQUENCY_HZ_3D,
@@ -24,7 +24,7 @@ from curl_robot_2d_mjx.deployment_rolling_3d import (
 )
 from scripts import train_mjx_3d_roll_distillation
 from scripts.export_rtneural import convert as convert_rtneural
-from curl_robot_2d_mjx.randomization_3d import (
+from dillo_mjx.randomization_3d import (
     RollingStudentDeployDomainRandomization,
     validate_student_deploy_domain_randomization_3d,
 )

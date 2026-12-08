@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from curl_robot_2d_mjx.reward_walking_3d import (
+from dillo_mjx.reward_walking_3d import (
     WALKING_REWARD_TERM_NAMES_3D,
     Walking3DRewardConfig,
     reward_terms_walking_3d,

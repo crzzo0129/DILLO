@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jp
 import numpy as np
 
-from scripts.deploy_gait import init_hip_rom, sample_command, update_hip_rom
+from dillo_mjx.deploy_gait import init_hip_rom, sample_command, update_hip_rom
 
 
 UPDATE = functools.partial(

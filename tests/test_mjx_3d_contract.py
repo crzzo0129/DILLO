@@ -4,15 +4,15 @@ import unittest
 import mujoco
 import numpy as np
 
-from curl_robot_2d.model_3d import JOINT_NAMES_3D
-from curl_robot_2d_mjx.config_3d import (
+from dillo.model_3d import JOINT_NAMES_3D
+from dillo_mjx.config_3d import (
     GEOMETRY_NAMES_3D,
     Rolling3DConfig,
     physics_profile_3d,
     validate_3d_config,
 )
-from curl_robot_2d_mjx.curriculum_3d import curriculum_stages_3d
-from curl_robot_2d_mjx.environment_3d import (
+from dillo_mjx.curriculum_3d import curriculum_stages_3d
+from dillo_mjx.environment_3d import (
     ACTION_SIZE_3D,
     BASELINE_3D_CEM_CONTROLLER,
     DEFAULT_3D_CEM_CONTROLLER,
@@ -52,11 +52,11 @@ from curl_robot_2d_mjx.environment_3d import (
     validate_rolling_morphology_3d,
     validate_rollingquad_self_collision_contract_3d,
 )
-from curl_robot_2d_mjx.randomization_3d import (
+from dillo_mjx.randomization_3d import (
     Rolling3DDomainRandomization,
     validate_domain_randomization_3d,
 )
-from curl_robot_2d_mjx.reward_3d import Rolling3DRewardConfig
+from dillo_mjx.reward_3d import Rolling3DRewardConfig
 from scripts import mjx_3d_smoke
 
 
@@ -1044,7 +1044,7 @@ class MJX3DContractTest(unittest.TestCase):
 
     def test_3d_environment_declares_required_metrics_and_guards(self) -> None:
         source = (
-            PROJECT_ROOT / "curl_robot_2d_mjx" / "environment_3d.py"
+            PROJECT_ROOT / "dillo_mjx" / "environment_3d.py"
         ).read_text(encoding="utf-8")
         for token in (
             "failure_lateral_drift",
@@ -1128,7 +1128,7 @@ class MJX3DContractTest(unittest.TestCase):
         self.assertAlmostEqual(scale_below, 0.36, places=6)
 
     def test_forward_command_lookup_round_trips_scan_points(self) -> None:
-        from curl_robot_2d_mjx.environment_3d import (
+        from dillo_mjx.environment_3d import (
             FORWARD_COMMAND_LOOKUP_SCALES,
             FORWARD_COMMAND_LOOKUP_SPEEDS_M_S,
         )

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 import numpy as np
 
-from curl_robot_2d_mjx.rolling_speed_tracking import (
+from dillo_mjx.rolling_speed_tracking import (
     update_speed_window, update_speed_settling, select_speed_checkpoint, speed_checkpoint_eligible,
     exploration_should_stop)
 from scripts.run_rolling_speed_fast import build_command
@@ -84,7 +84,7 @@ class SpeedTrackingTest(unittest.TestCase):
 
     def test_gradient_diagnostics_preserve_gradients_and_restore_hook_on_failure(self):
         import jax.numpy as jp
-        from curl_robot_2d_mjx.rolling_ppo_gradient_diagnostics import train_with_gradient_diagnostics
+        from dillo_mjx.rolling_ppo_gradient_diagnostics import train_with_gradient_diagnostics
         Gradients=namedtuple('Gradients','policy value')
         gradients=Gradients({'x':jp.array([3.])},{'x':jp.array([4.])})
         original=SimpleNamespace(loss_and_pgrad=lambda *a,**kw: lambda *a: ((jp.array(1.),{}),gradients))

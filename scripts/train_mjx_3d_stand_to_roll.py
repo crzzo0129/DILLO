@@ -28,18 +28,19 @@ import time
 
 import numpy as np
 
-from curl_robot_2d_mjx.config_stand_to_roll import (
+from dillo_mjx.config_stand_to_roll import (
     STAND_TO_ROLL_CURRICULUM_STAGES,
     StandToRollConfig,
     stand_to_roll_curriculum_config,
 )
-from curl_robot_2d_mjx.deployment_rolling_3d import (
+from dillo_mjx.deployment_rolling_3d import (
     CONTROLLER_JOINT_NAMES_3D,
     ROLLING_DEPLOY_OBSERVATION_SIZE_3D,
 )
-from curl_robot_2d_mjx.environment_3d import model_path_3d
-from curl_robot_2d_mjx.runtime import configure_cloud_runtime, describe_runtime
-from curl_robot_2d_mjx.stand_to_roll_training import (
+from dillo_mjx.environment_3d import model_path_3d
+from dillo_mjx.full_reset_wrapper import wrap_full_reset_brax_env
+from dillo_mjx.runtime import configure_cloud_runtime, describe_runtime
+from dillo_mjx.stand_to_roll_training import (
     STAND_TO_ROLL_ACTION_SIZE,
     STAND_TO_ROLL_HIDDEN_LAYERS,
     action_center_and_scale,
@@ -424,7 +425,7 @@ def _train_ppo(args, stage_out):
     from brax.training.agents.ppo import networks as ppo_networks
     from brax.training.agents.ppo import train as ppo
 
-    from curl_robot_2d_mjx.environment_stand_to_roll_3d import (
+    from dillo_mjx.environment_stand_to_roll_3d import (
         make_stand_to_roll_env_3d,
     )
 
@@ -590,6 +591,8 @@ def _train_ppo(args, stage_out):
         raise RuntimeError("Brax PPO must support save_checkpoint_path")
     if "max_grad_norm" in train_parameters:
         kwargs["max_grad_norm"] = 0.5
+    if "wrap_env_fn" in train_parameters:
+        kwargs["wrap_env_fn"] = wrap_full_reset_brax_env
     if args.restore_checkpoint is not None:
         if "restore_checkpoint_path" not in train_parameters:
             raise RuntimeError("installed Brax PPO cannot restore curriculum checkpoints")

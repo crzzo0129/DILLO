@@ -9,7 +9,7 @@ import shlex
 import subprocess
 import sys
 
-from scripts.run_rolling_handoff_tracking import run_logged
+from dillo_mjx.rolling_launcher_utils import run_logged
 
 
 def build_command(saved, *, source, step, bank, out, steps, learning_rate, max_learning_rate,
@@ -71,6 +71,7 @@ def main():
     parser.add_argument('--exploration-stop-drop',type=float,default=.15)
     parser.add_argument('--exploration-stop-patience',type=int,default=3)
     parser.add_argument('--exploration-warmup-steps',type=int,default=245760)
+    parser.add_argument('--max-devices',type=int,default=None)
     parser.add_argument('--no-performance-stop',action='store_true')
     parser.add_argument('--dry-run',action='store_true')
     args = parser.parse_args()
@@ -99,6 +100,8 @@ def main():
             steps=args.steps,learning_rate=args.learning_rate,max_learning_rate=args.max_learning_rate,
             exploration_stop_drop=args.exploration_stop_drop, exploration_stop_patience=args.exploration_stop_patience,
             exploration_warmup_steps=args.exploration_warmup_steps,no_performance_stop=args.no_performance_stop)
+        if args.max_devices is not None:
+            command += ['--max-devices', str(args.max_devices)]
     except ValueError as error:
         parser.error(str(error))
     print('Actor-only continuation; source PPO actor/critic/normalizer restored; optimizer reinitialized.')
@@ -110,7 +113,6 @@ def main():
     if args.dry_run:
         print(shlex.join(command))
         return
-    os.environ.setdefault('CUDA_VISIBLE_DEVICES','0,1,2,3')
     subprocess.run([sys.executable,'-m','unittest','discover','-s','tests',
                     '-p','test_rolling_speed_fast.py','-v'],check=True)
     out.mkdir(parents=True)

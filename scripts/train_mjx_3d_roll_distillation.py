@@ -21,10 +21,11 @@ import time
 
 import numpy as np
 
-from curl_robot_2d_mjx.cem_reference import load_cem_reference
-from curl_robot_2d_mjx.config_3d import Rolling3DConfig, physics_profile_3d
-from curl_robot_2d_mjx.deployment_rolling_3d import (
+from dillo_mjx.cem_reference import load_cem_reference
+from dillo_mjx.config_3d import Rolling3DConfig, physics_profile_3d
+from dillo_mjx.deployment_rolling_3d import (
     CONTROLLER_JOINT_NAMES_3D,
+    HARDWARE_CONTROLLER_JOINT_NAMES_3D,
     HARDWARE_IMU_PUBLISH_FREQUENCY_HZ_3D,
     HARDWARE_POLICY_FREQUENCY_HZ_3D,
     ROLLING_CONTROLLER_ACTION_MASK_3D,
@@ -37,20 +38,20 @@ from curl_robot_2d_mjx.deployment_rolling_3d import (
     push_rolling_deploy_frame_3d,
     rolling_deploy_frame_3d,
 )
-from curl_robot_2d_mjx.environment_3d import (
+from dillo_mjx.environment_3d import (
     FORWARD_COMMAND_LOOKUP_SPEEDS_M_S,
     OBSERVATION_SIZE_3D,
     PHASE_FEEDBACK_SIZE_3D,
     ROLLINGQUAD_GEOMETRIES_3D,
     cem_controller_path_3d,
 )
-from curl_robot_2d_mjx.runtime import configure_cloud_runtime, describe_runtime
-from curl_robot_2d_mjx.startup_rolling_3d import add_stand_startup_arguments, with_stand_startup
-from curl_robot_2d_mjx.rolling_diagnostics_3d import (
+from dillo_mjx.runtime import configure_cloud_runtime, describe_runtime
+from dillo_mjx.startup_rolling_3d import add_stand_startup_arguments, with_stand_startup
+from dillo_mjx.rolling_diagnostics_3d import (
     lateral_state_features_3d,
     save_lateral_trace,
 )
-from curl_robot_2d_mjx.randomization_3d import (
+from dillo_mjx.randomization_3d import (
     RollingStudentDeployDomainRandomization,
 )
 
@@ -553,19 +554,19 @@ def main(argv=None):
     import flax.linen as linen
     import optax
 
-    from curl_robot_2d_mjx.distillation_execution import BatchExecution, timed_stage
+    from dillo_mjx.distillation_execution import BatchExecution, timed_stage
     execution = BatchExecution(args.num_devices)
     print(f"[devices] {execution.description}; global_envs={args.envs} "
           f"envs/device={args.envs // args.num_devices}", flush=True)
 
-    from curl_robot_2d_mjx.environment_3d import make_brax_env_3d
-    from curl_robot_2d_mjx.randomization_3d import (
+    from dillo_mjx.environment_3d import make_brax_env_3d
+    from dillo_mjx.randomization_3d import (
         make_student_deploy_domain_randomization_fn_3d,
         make_terrain_randomization_fn_3d,
     )
-    from curl_robot_2d_mjx.terrain_3d import slope_terrain_config_from_task
+    from dillo_mjx.terrain_3d import slope_terrain_config_from_task
     from scripts.export_rtneural import convert as convert_rtneural
-    from scripts.train_mjx_3d_residual_ppo import (
+    from dillo_mjx.ppo_networks import (
         _zero_centered_residual_network_factory,
     )
 
@@ -651,13 +652,37 @@ def main(argv=None):
             lambda observation, keys: jp.zeros((observation.shape[0], 8), dtype=observation.dtype)
         )
         teacher_description = "cem_reference_only"
-    reset_batch = execution.batch_jit(jax.vmap(teacher_env.reset))
-    step_batch = execution.batch_jit(jax.vmap(teacher_env.step))
-    from curl_robot_2d_mjx.distillation_eval_snapshots import evaluation_environment_seed
+    from dillo_mjx.distillation_eval_snapshots import evaluation_environment_seed
     eval_environment_seed = evaluation_environment_seed(
         args.seed, args.eval_seed, args.eval_environment_seed)
-    eval_teacher_reset_batch = execution.batch_jit(jax.vmap(
-        lambda key: teacher_env.reset(key, seed=eval_environment_seed)))
+    if args.terrain_enabled:
+        teacher_terrain_fn = make_terrain_randomization_fn_3d(
+            slope_terrain_config_from_task(teacher_task),
+            slope_probability=args.terrain_slope_probability,
+            max_angle_deg=args.terrain_max_angle_deg,
+        )
+        teacher_train_keys = jax.random.split(
+            jax.random.PRNGKey(args.seed + 10_000), args.envs
+        )
+        teacher_train_wrapper = brax_training_wrappers.DomainRandomizationVmapWrapper(
+            teacher_env,
+            lambda model: teacher_terrain_fn(model, teacher_train_keys),
+        )
+        reset_batch = jax.jit(teacher_train_wrapper.reset)
+        step_batch = jax.jit(teacher_train_wrapper.step)
+        teacher_eval_keys = jax.random.split(
+            jax.random.PRNGKey(args.seed + 20_000), args.eval_envs
+        )
+        teacher_eval_wrapper = brax_training_wrappers.DomainRandomizationVmapWrapper(
+            teacher_env,
+            lambda model: teacher_terrain_fn(model, teacher_eval_keys),
+        )
+        eval_teacher_reset_batch = jax.jit(teacher_eval_wrapper.reset)
+    else:
+        reset_batch = execution.batch_jit(jax.vmap(teacher_env.reset))
+        step_batch = execution.batch_jit(jax.vmap(teacher_env.step))
+        eval_teacher_reset_batch = execution.batch_jit(jax.vmap(
+            lambda key: teacher_env.reset(key, seed=eval_environment_seed)))
 
     controller_qpos_indices = []
     import mujoco
@@ -796,7 +821,7 @@ def main(argv=None):
                 return jp.where(shaped, new_value, old_value)
 
             def warmup(carry, index):
-                current, current_history, current_previous = carry
+                current, current_history, current_previous, lane_failed = carry
                 step_key = jax.random.fold_in(rng_key, index)
                 policy_key, noise_key = jax.random.split(step_key)
                 candidate_history = deployment_observation(
@@ -811,20 +836,37 @@ def main(argv=None):
                 candidate_previous = effective_action_to_controller_action_3d(
                     jp, candidate.info["last_action"]
                 )
-                take = (index < warmup_steps) & (candidate.done < 0.5)
+                step_failed = candidate.done >= 0.5
+                next_failed = lane_failed | ((index < warmup_steps) & step_failed)
+                take = (index < warmup_steps) & (~step_failed) & (~lane_failed)
                 current = jax.tree_util.tree_map(
                     lambda new, old: choose(take, new, old), candidate, current
                 )
                 current_history = choose(take, candidate_history, current_history)
                 current_previous = choose(take, candidate_previous, current_previous)
-                return (current, current_history, current_previous), None
+                return (current, current_history, current_previous, next_failed), None
 
-            result, _ = jax.lax.scan(
+            (final_state, final_history, final_previous, lane_failed), _ = jax.lax.scan(
                 warmup,
-                (state, history, previous_action),
+                (
+                    state,
+                    history,
+                    previous_action,
+                    jp.zeros((batch_size,), dtype=bool),
+                ),
                 jp.arange(args.snapshot_warmup_max_steps),
             )
-            return result
+            valid = ~lane_failed
+            fallback_index = jp.argmax(valid)
+            safe_indices = jp.where(
+                jp.any(valid),
+                jp.where(valid, jp.arange(batch_size), fallback_index),
+                jp.arange(batch_size),
+            )
+            return jax.tree_util.tree_map(
+                lambda value: value[safe_indices],
+                (final_state, final_history, final_previous),
+            )
 
         return snapshot_reset
 
@@ -880,9 +922,12 @@ def main(argv=None):
             noise_key,
             args.observation_noise_scale,
         )
-        observation_sum += jp.sum(history, axis=0)
-        observation_square_sum += jp.sum(jp.square(history), axis=0)
-        observation_count += args.envs
+        active_mask = (state.done < 0.5).astype(jp.float32)
+        observation_sum += jp.sum(history * active_mask[:, None], axis=0)
+        observation_square_sum += jp.sum(
+            jp.square(history) * active_mask[:, None], axis=0
+        )
+        observation_count += jp.sum(active_mask)
         teacher_action = teacher_policy_batch(state.obs, policy_keys)
         state = step_batch(state, teacher_action)
         previous_controller_action = effective_action_to_controller_action_3d(
@@ -944,6 +989,13 @@ def main(argv=None):
 
     params_were_frozen = isinstance(student_params, FrozenDict)
     mutable_student_params = unfreeze(student_params)
+    if (
+        "location" not in mutable_student_params["params"]
+        and "hidden_3" in mutable_student_params["params"]
+    ):
+        mutable_student_params["params"]["location"] = mutable_student_params[
+            "params"
+        ].pop("hidden_3")
     location_params = mutable_student_params["params"]["location"]
     locked_indices = jp.asarray((0, 3, 6, 9))
     location_params["kernel"] = location_params["kernel"].at[
@@ -988,9 +1040,23 @@ def main(argv=None):
     observation_std = jax.device_put(observation_std, execution.replicated)
 
     def make_train_step(current_optimizer):
-        @execution.train_jit
-        def train_step(params, opt_state, observation, target, velocity_target):
+        @execution.jax.jit(
+            in_shardings=(
+                execution.replicated,
+                execution.replicated,
+                execution.batch,
+                execution.batch,
+                execution.batch,
+                execution.batch,
+            ),
+            out_shardings=(execution.replicated,) * 4,
+        )
+        def train_step(
+            params, opt_state, observation, target, velocity_target, sample_mask
+        ):
             normalized = (observation - observation_mean) / observation_std
+            weight = sample_mask.astype(jp.float32)
+            weight_sum = jp.maximum(jp.sum(weight), 1.0)
 
             def loss_fn(current_params):
                 prediction, velocity_estimate = student.apply(
@@ -1002,13 +1068,20 @@ def main(argv=None):
                 error = controller_action_to_effective_action_3d(
                     jp, prediction - target
                 )
-                action_mse = jp.mean(jp.square(error))
+                per_sample_action_mse = jp.mean(jp.square(error), axis=-1)
+                action_mse = jp.sum(per_sample_action_mse * weight) / weight_sum
                 velocity_error = velocity_estimate - velocity_target
-                velocity_mse = jp.mean(jp.square(velocity_error))
+                per_sample_velocity_mse = jp.mean(
+                    jp.square(velocity_error), axis=-1
+                )
+                velocity_mse = (
+                    jp.sum(per_sample_velocity_mse * weight) / weight_sum
+                )
                 loss = action_mse + velocity_loss_weight * velocity_mse
+                masked_abs = jp.abs(error) * weight[:, None]
                 return loss, (
                     jp.sqrt(action_mse),
-                    jp.max(jp.abs(error)),
+                    jp.max(masked_abs),
                     jp.sqrt(velocity_mse),
                 )
 
@@ -1052,6 +1125,9 @@ def main(argv=None):
             jp, next_state.info["last_action"]
         )
         velocity_target = privileged_base_velocity_3d(state.obs)
+        sample_mask = (state.done < 0.5) & (
+            next_state.metrics["failure_nonfinite"] < 0.5
+        )
         (
             student_params,
             optimizer_state,
@@ -1063,6 +1139,7 @@ def main(argv=None):
             history,
             target,
             velocity_target,
+            sample_mask,
         )
         state = next_state
         previous_controller_action = target
@@ -1103,6 +1180,7 @@ def main(argv=None):
         ),
         terrain_enabled=args.terrain_enabled,
         terrain_slope_angle_deg=0.0,
+        explicit_phase_observation=args.teacher_explicit_phase_observation,
         args=args,
     )
     direct_task = with_stand_startup(direct_task, args)
@@ -1147,36 +1225,54 @@ def main(argv=None):
     def batched_direct_environment(env, batch_size, model_seed):
         """Create nominal vmap or per-environment randomized MJX calls."""
 
-        if args.terrain_enabled:
-            randomization_fn = make_terrain_randomization_fn_3d(
-                slope_terrain_config_from_task(direct_task),
-                slope_probability=args.terrain_slope_probability,
-                max_angle_deg=args.terrain_max_angle_deg,
-            )
-            model_keys = jax.random.split(
-                jax.random.PRNGKey(model_seed), batch_size
-            )
-            wrapper = brax_training_wrappers.DomainRandomizationVmapWrapper(
-                env,
-                lambda model: randomization_fn(model, model_keys),
-            )
-            return wrapper, jax.jit(wrapper.reset), jax.jit(wrapper.step)
-        if deploy_dr_settings is None:
+        if not args.terrain_enabled and deploy_dr_settings is None:
             return (
                 None,
                 execution.batch_jit(jax.vmap(env.reset)),
                 execution.batch_jit(jax.vmap(env.step)),
             )
-        randomization_fn = make_student_deploy_domain_randomization_fn_3d(
-            deploy_dr_settings,
-            torso_body_id=env.torso_body_id,
+
+        terrain_fn = (
+            make_terrain_randomization_fn_3d(
+                slope_terrain_config_from_task(direct_task),
+                slope_probability=args.terrain_slope_probability,
+                max_angle_deg=args.terrain_max_angle_deg,
+            )
+            if args.terrain_enabled
+            else None
+        )
+        deploy_fn = (
+            make_student_deploy_domain_randomization_fn_3d(
+                deploy_dr_settings,
+                torso_body_id=env.torso_body_id,
+            )
+            if deploy_dr_settings is not None
+            else None
         )
         model_keys = jax.random.split(
             jax.random.PRNGKey(model_seed), batch_size
         )
+
+        def combined_randomization_fn(model):
+            if terrain_fn is not None and deploy_fn is not None:
+                terrain_model, _ = terrain_fn(model, model_keys)
+                deploy_keys = jax.vmap(
+                    lambda key: jax.random.fold_in(key, 0xD100)
+                )(model_keys)
+                deploy_model, deploy_in_axes = deploy_fn(model, deploy_keys)
+                return (
+                    deploy_model.tree_replace(
+                        {"hfield_data": terrain_model.hfield_data}
+                    ),
+                    deploy_in_axes.tree_replace({"hfield_data": 0}),
+                )
+            if terrain_fn is not None:
+                return terrain_fn(model, model_keys)
+            return deploy_fn(model, model_keys)
+
         wrapper = brax_training_wrappers.DomainRandomizationVmapWrapper(
             env,
-            lambda model: randomization_fn(model, model_keys),
+            combined_randomization_fn,
         )
         return wrapper, jax.jit(wrapper.reset), jax.jit(wrapper.step)
 
@@ -1312,8 +1408,15 @@ def main(argv=None):
     def reset_dagger_rollout(key):
         pool = reset_rollout(key, args.envs)
         if args.dagger_snapshot_sampling == "uniform":
+            if args.random_cem_snapshots:
+                state_u, hist_u, prev_u = pool
+                state_u = state_u.replace(info={
+                    **state_u.info,
+                    "step_count": jp.zeros_like(state_u.info["step_count"]),
+                })
+                return state_u, hist_u, prev_u
             return pool
-        from curl_robot_2d_mjx.distillation_curriculum import low_speed_snapshot_indices
+        from dillo_mjx.distillation_curriculum import low_speed_snapshot_indices
         # Only command vectors cross to the host. Gather the entire paired
         # state/history/action tree on device using the same indices.
         indices, sampling = low_speed_snapshot_indices(
@@ -1335,7 +1438,7 @@ def main(argv=None):
               f"takeover horizon={args.episode_length * direct_task.control_timestep:.2f}s", flush=True)
         return reset_state, reset_history, reset_previous
 
-    from curl_robot_2d_mjx.distillation_execution import make_reset_finished_rollouts
+    from dillo_mjx.distillation_execution import make_reset_finished_rollouts
     reset_finished_rollouts = make_reset_finished_rollouts()
 
     if not args.eval_only:
@@ -1421,6 +1524,9 @@ def main(argv=None):
             )
         )
         velocity_target = privileged_base_velocity_3d(dagger_state.obs)
+        sample_mask = (dagger_state.done < 0.5) & (
+            teacher_label_state.metrics["failure_nonfinite"] < 0.5
+        )
         (
             student_params,
             dagger_optimizer_state,
@@ -1432,6 +1538,7 @@ def main(argv=None):
             dagger_history,
             teacher_controller_action,
             velocity_target,
+            sample_mask,
         )
 
         teacher_probability = dagger_teacher_probability(
@@ -1466,7 +1573,12 @@ def main(argv=None):
         dagger_previous_controller_action = behavior_controller_action
 
         if args.random_cem_snapshots:
-            reset_state, reset_history, reset_previous = reset_pool
+            slot_indices = jax.random.randint(
+                reset_key, (args.envs,), 0, args.envs
+            )
+            reset_state, reset_history, reset_previous = jax.tree_util.tree_map(
+                lambda value: value[slot_indices], reset_pool
+            )
         else:
             reset_keys = jax.random.split(reset_key, args.envs)
             reset_state = direct_reset_batch(reset_keys)
@@ -1589,7 +1701,7 @@ def main(argv=None):
         cache = args.eval_snapshot_cache
         if cache is not None:
             import hashlib
-            from curl_robot_2d_mjx.distillation_eval_snapshots import load_snapshot_arrays, save_snapshot_arrays
+            from dillo_mjx.distillation_eval_snapshots import load_snapshot_arrays, save_snapshot_arrays
             cache_contract = {
                 "teacher_task": asdict(teacher_task), "envs": args.eval_envs,
                 "environment_seed": eval_environment_seed,
@@ -1601,7 +1713,7 @@ def main(argv=None):
                                        if args.steering_calibration else None),
                 "model_xml_sha256": hashlib.sha256(teacher_env.model_path.read_bytes()).hexdigest(),
                 "environment_code_sha256": hashlib.sha256(
-                    (Path(__file__).resolve().parents[1] / "curl_robot_2d_mjx/environment_3d.py").read_bytes()).hexdigest(),
+                    (Path(__file__).resolve().parents[1] / "dillo_mjx/environment_3d.py").read_bytes()).hexdigest(),
             }
             # Normalize dataclass tuples and paths to their JSON representation.
             cache_contract = json.loads(json.dumps(cache_contract))
@@ -1987,7 +2099,7 @@ def main(argv=None):
         flush=True,
     )
 
-    from curl_robot_2d_mjx.distillation_evaluation import save_command_evaluation
+    from dillo_mjx.distillation_evaluation import save_command_evaluation
     command_evaluation = save_command_evaluation(
         args.out,
         forward_commands=np.asarray(jax.device_get(eval_forward_commands)),
@@ -2107,7 +2219,9 @@ def main(argv=None):
         config,
         activation="elu",
         observation_history=ROLLING_DEPLOY_OBSERVATION_HISTORY_3D,
+        normalization="batchnorm",
     )
+    rtneural["joint_names"] = list(HARDWARE_CONTROLLER_JOINT_NAMES_3D)
     with (args.out / "student_rtneural.json").open(
         "w", encoding="utf-8"
     ) as output_file:

@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from curl_robot_2d_mjx.reward_3d import (
+from dillo_mjx.reward_3d import (
     REWARD_3D_TERM_NAMES,
     Rolling3DRewardConfig,
     bounded_huber_cost_3d,

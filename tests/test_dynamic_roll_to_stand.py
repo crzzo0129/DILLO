@@ -7,14 +7,14 @@ from pathlib import Path
 from dataclasses import asdict
 import numpy as np
 from scripts.train_mjx_3d_transition_ppo import parse_args, build_task
-from curl_robot_2d_mjx.environment_3d import model_path_3d, geometry_parameters_3d
-from curl_robot_2d_mjx.environment_walking_3d import validate_walking_morphology_3d
-from curl_robot_2d_mjx.reward_transition_3d import Transition3DRewardConfig, reward_terms_roll_to_stand_3d
+from dillo_mjx.environment_3d import model_path_3d, geometry_parameters_3d
+from dillo_mjx.environment_walking_3d import validate_walking_morphology_3d
+from dillo_mjx.reward_transition_3d import Transition3DRewardConfig, reward_terms_roll_to_stand_3d
 
 
 class DynamicContracts(unittest.TestCase):
     def test_reference_dynamics_and_split(self):
-        from curl_robot_2d_mjx.reference_bank_contract_3d import validate_reference_split
+        from dillo_mjx.reference_bank_contract_3d import validate_reference_split
         task = build_task(parse_args(["--dynamic-roll-to-stand", "--geometry", "rollingquad_2_primitive"]))
         with tempfile.TemporaryDirectory() as directory:
             train, evaluation = Path(directory) / "train.npz", Path(directory) / "eval.npz"
@@ -46,7 +46,7 @@ class DynamicContracts(unittest.TestCase):
 
     def test_handcrafted_residual_matches_deploy_actor_contract(self):
         import mujoco
-        from curl_robot_2d_mjx.deployment_transition_3d import (
+        from dillo_mjx.deployment_transition_3d import (
             transition_controller_metadata_3d,
         )
         task = build_task(parse_args([

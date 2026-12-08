@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import mujoco
 
-from curl_robot_2d_mjx.cem_reference import load_cem_reference
+from dillo_mjx.cem_reference import load_cem_reference
 from scripts import evaluate_3d_symmetric_cem_reference as bridge
 
 

@@ -20,15 +20,15 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import mujoco
 import numpy as np
 
-from curl_robot_2d_mjx.cem_reference import (
+from dillo_mjx.cem_reference import (
     CEMReferenceGeometry, advance_oscillator, load_cem_reference, reference_action,
 )
-from curl_robot_2d_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D, rolling_deploy_frame_3d
-from curl_robot_2d_mjx.environment_3d import (
+from dillo_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D, rolling_deploy_frame_3d
+from dillo_mjx.environment_3d import (
     apply_physics_options_3d, disable_rollingquad_self_collision_3d,
     duplicate_planar_action_3d, model_path_3d, reference_startup_scale_3d,
 )
-from curl_robot_2d_mjx.steering_calibration import load_steering_calibration
+from dillo_mjx.steering_calibration import load_steering_calibration
 from scripts.calibrate_cem_steering import CONTROLLER, GEOMETRY, PATTERN, TASK
 from scripts.collect_rolling_velocity_data import (
     ACTION_SCALES, ACTIVE, encode_motor_target, make_command_schedule, speed_statistics,

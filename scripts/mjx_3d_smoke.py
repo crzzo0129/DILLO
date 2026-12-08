@@ -6,13 +6,13 @@ import argparse
 import json
 import time
 
-from curl_robot_2d_mjx.config_3d import (
+from dillo_mjx.config_3d import (
     PHYSICS_PROFILE_NAMES_3D,
     Rolling3DConfig,
     physics_profile_3d,
 )
-from curl_robot_2d_mjx.environment_3d import DEFAULT_3D_CEM_CONTROLLER
-from curl_robot_2d_mjx.runtime import (
+from dillo_mjx.environment_3d import DEFAULT_3D_CEM_CONTROLLER
+from dillo_mjx.runtime import (
     configure_cloud_runtime,
     describe_runtime,
 )
@@ -69,8 +69,8 @@ def main(argv=None) -> None:
     import jax
     import jax.numpy as jp
 
-    from curl_robot_2d_mjx.cem_reference import load_cem_reference
-    from curl_robot_2d_mjx.environment_3d import make_brax_env_3d
+    from dillo_mjx.cem_reference import load_cem_reference
+    from dillo_mjx.environment_3d import make_brax_env_3d
 
     print(json.dumps(describe_runtime(), indent=2), flush=True)
     task = physics_profile_3d(

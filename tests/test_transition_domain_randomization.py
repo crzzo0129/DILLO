@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 import numpy as np
-from curl_robot_2d_mjx.transition_domain_randomization_3d import apply_model_samples
+from dillo_mjx.transition_domain_randomization_3d import apply_model_samples
 from scripts.train_mjx_3d_transition_ppo import build_task, parse_args
 
 

@@ -14,7 +14,7 @@ from scripts.export_rtneural import (
 )
 
 
-def convert_transition(checkpoint, config, *, runtime="static"):
+def convert_transition(checkpoint, config, *, runtime="static", normalization="batchnorm"):
     config = dict(config)
     if config.get("requires_target_rate_limiter") and runtime != "pitch_hot_switch":
         raise ValueError("This policy needs the updated neural_controller hot-switch runtime. "
@@ -53,7 +53,13 @@ def convert_transition(checkpoint, config, *, runtime="static"):
     if not isinstance(mean, Mapping) or not isinstance(std, Mapping):
         raise ValueError("expected asymmetric normalizer with state/privileged_state keys")
     actor_checkpoint = ({"mean": mean["state"], "std": std["state"]}, actor, {})
-    return convert(actor_checkpoint, config, activation="elu", observation_history=20)
+    return convert(
+        actor_checkpoint,
+        config,
+        activation="elu",
+        observation_history=20,
+        normalization=normalization,
+    )
 
 
 def main(argv=None):
@@ -64,9 +70,11 @@ def main(argv=None):
                         help="deployment_config.json written by Transition training")
     parser.add_argument("--runtime", choices=("static", "pitch_hot_switch"), default="static",
                         help="pitch_hot_switch requires the updated C++ runtime with target limiting")
+    parser.add_argument("--normalization", choices=("batchnorm", "folded", "identity"), default="batchnorm",
+                        help="batchnorm avoids cancellation in constant desired_world_z channels")
     args = parser.parse_args(argv)
     document = convert_transition(_load_checkpoint(args.checkpoint), _read_config(args.config),
-                                  runtime=args.runtime)
+                                  runtime=args.runtime, normalization=args.normalization)
     _write_json(args.output, document)
     print(f"Exported Actor only: {document['in_shape']} -> {document['out_shape']}")
 

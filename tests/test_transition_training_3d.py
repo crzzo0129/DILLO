@@ -11,16 +11,16 @@ import unittest
 
 import numpy as np
 
-from curl_robot_2d_mjx.config_transition_3d import (
+from dillo_mjx.config_transition_3d import (
     Transition3DConfig, TransitionMode3D, stabilize_failure_update_3d,
     validate_transition_config_3d,
 )
-from curl_robot_2d_mjx.reward_transition_3d import Transition3DRewardConfig, reward_terms_transition_3d
-from curl_robot_2d_mjx.training_transition_3d import (
+from dillo_mjx.reward_transition_3d import Transition3DRewardConfig, reward_terms_transition_3d
+from dillo_mjx.training_transition_3d import (
     initialize_transition_actor, transition_scale_logit, transition_curriculum_acceptance,
 )
-from curl_robot_2d_mjx.wrappers_transition_3d import select_reset_lanes
-from curl_robot_2d_mjx.environment_transition_3d import (
+from dillo_mjx.wrappers_transition_3d import select_reset_lanes
+from dillo_mjx.environment_transition_3d import (
     TRANSITION_PER_STEP_METRICS_3D, add_transition_per_step_metrics_3d,
 )
 from scripts.train_mjx_3d_transition_ppo import main

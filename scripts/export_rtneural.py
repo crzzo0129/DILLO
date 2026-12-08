@@ -129,8 +129,8 @@ def convert(
     observation_history: int | None = None,
     normalization: str = "folded",
 ) -> dict[str, Any]:
-    if normalization not in ("folded", "batchnorm"):
-        raise ValueError("normalization must be folded or batchnorm")
+    if normalization not in ("folded", "batchnorm", "identity"):
+        raise ValueError("normalization must be folded, batchnorm, or identity")
     if activation not in SUPPORTED_ACTIVATIONS:
         raise ValueError(
             f"unsupported RTNeural activation {activation!r}; choose one of "
@@ -139,17 +139,17 @@ def convert(
 
     normalizer, policy_params = _split_params(checkpoint)
     dense = _dense_layers(policy_params)
-    mean = _array(_field(normalizer, "mean"), "normalizer.mean").reshape(-1)
-    std = _array(_field(normalizer, "std"), "normalizer.std").reshape(-1)
-
     input_size = dense[0][1].shape[0]
-    if mean.shape != (input_size,) or std.shape != (input_size,):
-        raise ValueError(
-            f"normalizer size must be {input_size}, got mean={mean.shape}, "
-            f"std={std.shape}"
-        )
-    if np.any(std <= 0.0):
-        raise ValueError("normalizer.std must be strictly positive")
+    if normalization != "identity":
+        mean = _array(_field(normalizer, "mean"), "normalizer.mean").reshape(-1)
+        std = _array(_field(normalizer, "std"), "normalizer.std").reshape(-1)
+        if mean.shape != (input_size,) or std.shape != (input_size,):
+            raise ValueError(
+                f"normalizer size must be {input_size}, got mean={mean.shape}, "
+                f"std={std.shape}"
+            )
+        if np.any(std <= 0.0):
+            raise ValueError("normalizer.std must be strictly positive")
 
     configured_action_size = len(config.get("action_scale", []))
     final_size = dense[-1][1].shape[1]
@@ -330,8 +330,8 @@ def main() -> None:
     parser.add_argument("--activation", default="elu", choices=sorted(SUPPORTED_ACTIVATIONS))
     parser.add_argument("--config", help="controller metadata JSON to merge")
     parser.add_argument("--obs-history", type=int, help="expected observation history")
-    parser.add_argument("--normalization", choices=("folded", "batchnorm"), default="folded",
-                        help="batchnorm avoids cancellation in near-constant observation channels")
+    parser.add_argument("--normalization", choices=("folded", "batchnorm", "identity"), default="folded",
+                        help="batchnorm avoids cancellation in near-constant observation channels; identity omits normalization")
     parser.add_argument("--self-test", action="store_true", help="run an in-memory conversion test")
     args = parser.parse_args()
 

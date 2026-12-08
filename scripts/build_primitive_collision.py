@@ -28,7 +28,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
-from curl_robot_2d.pupper_shell_geometry import (
+from dillo.pupper_shell_geometry import (
     PupperShellDesign,
     solve_compact_geometry,
 )

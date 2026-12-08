@@ -12,8 +12,8 @@ os.environ.setdefault('OMP_NUM_THREADS', '1')
 import numpy as np
 import mujoco
 from scripts.export_rtneural import _activation
-from curl_robot_2d_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D
-from curl_robot_2d_mjx.reset_grounding import make_floor_clearance
+from dillo_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D
+from dillo_mjx.reset_grounding import make_floor_clearance
 from scripts.rolling_handoff import RollingHandoff, effective_action
 
 

@@ -10,7 +10,7 @@ import unittest
 
 import numpy as np
 
-from curl_robot_2d_mjx.rolling_diagnostics_3d import (
+from dillo_mjx.rolling_diagnostics_3d import (
     common_differential_action_3d,
     lateral_state_features_3d,
     save_lateral_trace,

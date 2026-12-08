@@ -1,7 +1,7 @@
 """Synthetic contact/kinematics sequences, NumPy only; no simulation or JAX."""
 import unittest
 import numpy as np
-from scripts.deploy_cycle_gait import init_cycle_gait, update_cycle_gait, METRICS
+from dillo_mjx.deploy_cycle_gait import init_cycle_gait, update_cycle_gait, METRICS
 
 
 def sequence(phases=(0., .5, .5, 0.), *, hip_offset=None, hip_amplitude=None,

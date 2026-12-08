@@ -12,13 +12,13 @@ from unittest.mock import patch
 
 import numpy as np
 
-from curl_robot_2d_mjx.config_transition_3d import (
+from dillo_mjx.config_transition_3d import (
     Transition3DConfig, transition_curriculum_config_3d, validate_transition_config_3d,
 )
-from curl_robot_2d_mjx.environment_transition_3d import TRANSITION_MODEL_PATH_3D
-from curl_robot_2d_mjx.roll_snapshot_curriculum_3d import select_roll_cycle_snapshots
-from curl_robot_2d_mjx.training_transition_3d import resolve_transition_checkpoint
-from curl_robot_2d_mjx.transition_initialization_3d import (
+from dillo_mjx.environment_transition_3d import TRANSITION_MODEL_PATH_3D
+from dillo_mjx.roll_snapshot_curriculum_3d import select_roll_cycle_snapshots
+from dillo_mjx.training_transition_3d import resolve_transition_checkpoint
+from dillo_mjx.transition_initialization_3d import (
     collect_roll_snapshots_3d, load_roll_snapshots_3d, save_roll_snapshots_3d,
     validate_roll_snapshots_3d, walking_start_state_3d,
 )

@@ -9,32 +9,34 @@ import inspect
 import json
 import math
 from pathlib import Path
+import sys
 import time
 
 import numpy as np
 
-from curl_robot_2d_mjx.cem_reference import load_cem_reference
-from curl_robot_2d_mjx.deployment_rolling_3d import (
+from dillo_mjx.cem_reference import load_cem_reference
+from dillo_mjx.deployment_rolling_3d import (
+    HARDWARE_CONTROLLER_JOINT_NAMES_3D,
     ROLLING_DEPLOY_OBSERVATION_SIZE_3D,
     controller_action_to_effective_action_3d,
 )
-from curl_robot_2d_mjx.environment_3d import (
+from dillo_mjx.environment_3d import (
     FORWARD_COMMAND_LOOKUP_SPEEDS_M_S,
     ROLLINGQUAD_GEOMETRIES_3D,
     cem_controller_path_3d,
 )
-from curl_robot_2d_mjx.randomization_3d import (
+from dillo_mjx.randomization_3d import (
     RollingStudentDeployDomainRandomization,
 )
-from curl_robot_2d_mjx.rolling_student_dr_ppo_3d import (
+from dillo_mjx.rolling_student_dr_ppo_3d import (
     ROLLING_STUDENT_PPO_ACTION_SIZE_3D,
     ROLLING_STUDENT_PPO_CRITIC_OBSERVATION_SIZE_3D,
     controller_student_output_layer_name_3d,
     expand_ppo_actor_to_controller_3d,
     initialize_ppo_actor_from_student_3d,
 )
-from curl_robot_2d_mjx.runtime import configure_cloud_runtime, describe_runtime
-from curl_robot_2d_mjx.startup_rolling_3d import (
+from dillo_mjx.runtime import configure_cloud_runtime, describe_runtime
+from dillo_mjx.startup_rolling_3d import (
     add_stand_startup_arguments,
     with_stand_startup,
 )
@@ -155,8 +157,20 @@ def parse_args(argv=None):
     parser.add_argument("--student-anchor-weight", type=float, default=0.02)
     parser.add_argument("--forward-tracking-weight", type=float,
                         help="override command-conditioned forward tracking reward weight")
+    parser.add_argument("--roll-progress-weight", type=float, default=None,
+                        help="override command-conditioned roll progress reward weight (0 disables speed bias)")
+    parser.add_argument("--forward-velocity-huber-weight", type=float, default=None,
+                        help="Huber/bounded-linear overspeed & underspeed penalty weight (strong deceleration gradient)")
+    parser.add_argument("--forward-velocity-sigma", type=float, default=None,
+                        help="forward velocity tracking scale in m/s")
     parser.add_argument("--yaw-tracking-weight", type=float,
                         help="override command-conditioned yaw tracking reward weight")
+    parser.add_argument("--resample-commands-on-reset", action="store_true",
+                        help="resample variable command segments at every snapshot reset")
+    parser.add_argument("--deceleration-command-probability", type=float, default=None,
+                        help="probability of forcing a lower initial speed command on snapshot reset")
+    parser.add_argument("--deceleration-recipe", action="store_true",
+                        help="apply Step 1 variable-command + Huber overspeed penalty + active deceleration defaults")
     parser.add_argument("--observation-noise-scale", type=float, default=1.0)
     parser.add_argument("--learning-rate", type=float, default=1.0e-4)
     parser.add_argument("--learning-rate-schedule", choices=("none", "adaptive_kl"), default="none",
@@ -204,7 +218,36 @@ def parse_args(argv=None):
         choices=("auto", "egl", "glfw", "osmesa", "disable"),
         default="disable",
     )
-    args = parser.parse_args(argv)
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+
+    def _flag_set(flag: str) -> bool:
+        return any(tok == flag or tok.startswith(flag + "=") for tok in raw_argv)
+
+    args = parser.parse_args(raw_argv)
+    if args.deceleration_recipe:
+        if not _flag_set("--command-interval-s"):
+            args.command_interval_s = 2.5
+        if args.roll_progress_weight is None:
+            args.roll_progress_weight = 0.0
+        if args.forward_velocity_huber_weight is None:
+            args.forward_velocity_huber_weight = 3.0
+        if args.forward_velocity_sigma is None:
+            args.forward_velocity_sigma = 0.12
+        if args.deceleration_command_probability is None:
+            args.deceleration_command_probability = 0.5
+        args.resample_commands_on_reset = True
+        if not _flag_set("--student-anchor-weight"):
+            args.student_anchor_weight = 0.0
+        if not _flag_set("--handoff-speed-slew-m-s2"):
+            args.handoff_speed_slew_m_s2 = 0.0
+        if not _flag_set("--initial-policy-std"):
+            args.initial_policy_std = 0.06
+        if not _flag_set("--learning-rate"):
+            args.learning_rate = 5.0e-5
+        if not _flag_set("--clipping-epsilon"):
+            args.clipping_epsilon = 0.15
+    if args.deceleration_command_probability is None:
+        args.deceleration_command_probability = 0.0
     if args.steering_calibration is not None and not args.command_conditioned:
         parser.error("--steering-calibration requires --command-conditioned")
     if args.fixed_eval_envs is None:
@@ -220,9 +263,10 @@ def parse_args(argv=None):
             parser.error("handoff bank was collected at P=5; use --rolling-hip-knee-kp-scale 1")
     if not math.isfinite(args.handoff_fraction) or not 0 < args.handoff_fraction < 1:
         parser.error("--handoff-fraction must be in (0,1)")
-    for name in ("handoff_speed_slew_m_s2", "handoff_initial_speed_max_m_s"):
-        if not math.isfinite(getattr(args,name)) or getattr(args,name) <= 0:
-            parser.error(name + " must be finite and positive")
+    if not math.isfinite(args.handoff_speed_slew_m_s2) or args.handoff_speed_slew_m_s2 < 0:
+        parser.error("handoff_speed_slew_m_s2 must be finite and nonnegative")
+    if not math.isfinite(args.handoff_initial_speed_max_m_s) or args.handoff_initial_speed_max_m_s <= 0:
+        parser.error("handoff_initial_speed_max_m_s must be finite and positive")
     if args.controller is None:
         args.controller = cem_controller_path_3d(args.geometry)
     values = PRESETS[args.preset].copy()
@@ -268,10 +312,23 @@ def parse_args(argv=None):
         parser.error("--rolling-hip-knee-kp-scale must be finite and in (0,2]")
     if args.snapshot_sampling != "uniform" and not (args.command_conditioned and args.rolling_snapshots):
         parser.error("tracking-focused sampling requires command-conditioned rolling snapshots")
-    for name in ("forward_tracking_weight", "yaw_tracking_weight"):
+    for name in (
+        "forward_tracking_weight",
+        "yaw_tracking_weight",
+        "roll_progress_weight",
+        "forward_velocity_huber_weight",
+    ):
         value = getattr(args, name)
         if value is not None and (not args.command_conditioned or not math.isfinite(value) or value < 0):
             parser.error(f"--{name.replace('_', '-')} requires command-conditioned mode and a finite nonnegative value")
+    if args.forward_velocity_sigma is not None and (
+        not args.command_conditioned
+        or not math.isfinite(args.forward_velocity_sigma)
+        or args.forward_velocity_sigma <= 0
+    ):
+        parser.error("--forward-velocity-sigma requires command-conditioned mode and a finite positive value")
+    if not math.isfinite(args.deceleration_command_probability) or not 0.0 <= args.deceleration_command_probability <= 1.0:
+        parser.error("--deceleration-command-probability must be finite and in [0,1]")
     for name in ("forward_command_min_m_s", "forward_command_max_m_s",
                  "turn_command_min_rad_s", "turn_command_max_rad_s", "command_interval_s"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
@@ -288,7 +345,7 @@ def parse_args(argv=None):
         if min(args.snapshot_pool_size, args.eval_snapshot_pool_size) < 4:
             parser.error("snapshot pools require at least four candidates")
         if args.command_interval_s < args.episode_length * 0.02:
-            parser.error("snapshot PPO currently requires a fixed command for the whole student episode")
+            args.resample_commands_on_reset = True
     if not math.isfinite(args.learning_rate) or args.learning_rate <= 0.0:
         parser.error("--learning-rate must be finite and positive")
     if (
@@ -315,11 +372,13 @@ def parse_args(argv=None):
     if args.handoff_bank is not None:
         if args.handoff_initial_speed_max_m_s < args.forward_command_max_m_s:
             parser.error('handoff initial speed cap must cover the final command range')
-        if args.command_interval_s < args.episode_length * .02:
-            parser.error('handoff recipe requires a fixed final command throughout each episode')
-        transition_limit = max((args.handoff_initial_speed_max_m_s - args.forward_command_min_m_s)
-                               / args.handoff_speed_slew_m_s2, args.turn_command_max_rad_s / .07)
-        if transition_limit + 2. > args.episode_length * .02:
+        speed_slew_time = (
+            (args.handoff_initial_speed_max_m_s - args.forward_command_min_m_s) / args.handoff_speed_slew_m_s2
+            if args.handoff_speed_slew_m_s2 > 0
+            else 0.0
+        )
+        transition_limit = max(speed_slew_time, args.turn_command_max_rad_s / .07)
+        if args.handoff_speed_slew_m_s2 > 0 and transition_limit + 2. > args.episode_length * .02:
             parser.error('handoff evaluation must leave at least 2 seconds after the longest command ramp')
     if args.fixed_eval_envs < 0 or args.training_metrics_steps < 1:
         parser.error("fixed-eval-envs must be nonnegative and training-metrics-steps positive")
@@ -377,14 +436,14 @@ def main(argv=None):
     from brax.training.agents.ppo import networks as ppo_networks
     from brax.training.agents.ppo import train as ppo
 
-    from curl_robot_2d_mjx.environment_3d import make_brax_env_3d
-    from curl_robot_2d_mjx.environment_rolling_student_dr_3d import (
+    from dillo_mjx.environment_3d import make_brax_env_3d
+    from dillo_mjx.environment_rolling_student_dr_3d import (
         make_rolling_student_dr_env_3d,
     )
-    from curl_robot_2d_mjx.randomization_3d import (
+    from dillo_mjx.randomization_3d import (
         make_student_deploy_domain_randomization_fn_3d,
     )
-    from curl_robot_2d_mjx.wrappers_rolling_student_dr_3d import (
+    from dillo_mjx.wrappers_rolling_student_dr_3d import (
         wrap_rolling_student_dr_3d,
     )
     from scripts.export_rtneural import convert as convert_rtneural
@@ -468,7 +527,7 @@ def main(argv=None):
     deploy_settings = RollingStudentDeployDomainRandomization().scaled(
         args.dr_strength
     )
-    from curl_robot_2d_mjx.reward_3d import Rolling3DRewardConfig
+    from dillo_mjx.reward_3d import Rolling3DRewardConfig
     reward_config = Rolling3DRewardConfig()
     if args.command_conditioned:
         # Tracking peaks at the requested speed. Keep rolling/stability terms
@@ -485,11 +544,23 @@ def main(argv=None):
         )
         overrides = {name: value for name, value in (
             ("forward_velocity", args.forward_tracking_weight),
-            ("yaw_rate_command", args.yaw_tracking_weight)) if value is not None}
+            ("yaw_rate_command", args.yaw_tracking_weight),
+            ("roll_progress", args.roll_progress_weight),
+            ("forward_velocity_huber", args.forward_velocity_huber_weight),
+            ("forward_velocity_sigma_m_s", args.forward_velocity_sigma)) if value is not None}
         reward_config = replace(reward_config, **overrides)
     critic_observation_size = ROLLING_STUDENT_PPO_CRITIC_OBSERVATION_SIZE_3D + (3 if args.command_conditioned else 0)
 
-    def make_env(seed, noise_scale, snapshot_pool=None, snapshot_sampling_cdf=None, *, nominal=False):
+    def make_env(
+        seed,
+        noise_scale,
+        snapshot_pool=None,
+        snapshot_sampling_cdf=None,
+        *,
+        nominal=False,
+        resample_commands=False,
+        deceleration_probability=0.0,
+    ):
         base = make_brax_env_3d(task, reward_config=reward_config, cem_reference=reference, seed=seed)
         return make_rolling_student_dr_env_3d(
             base,
@@ -501,16 +572,23 @@ def main(argv=None):
             command_conditioned=args.command_conditioned,
             snapshot_pool=snapshot_pool,
             snapshot_sampling_cdf=snapshot_sampling_cdf,
+            resample_commands_on_reset=resample_commands,
+            deceleration_command_probability=deceleration_probability,
         )
 
     train_pool = eval_pool = None
     snapshot_summary = None
     if args.rolling_snapshots:
-        from curl_robot_2d_mjx.rolling_student_snapshot_pool import build_cem_snapshot_pool
+        from dillo_mjx.rolling_student_snapshot_pool import build_cem_snapshot_pool
         pool_devices = min(jax.local_device_count(), args.max_devices or jax.local_device_count())
         if args.snapshot_pool_size % pool_devices or args.eval_snapshot_pool_size % pool_devices:
             raise ValueError("snapshot candidate counts must be divisible by the selected device count")
-        teacher_task = replace(task, direct_effective_action=False, residual_pair_differential_scale=0.25)
+        teacher_task = replace(
+            task,
+            direct_effective_action=False,
+            residual_pair_differential_scale=0.25,
+            turn_command_interval_s=max(task.turn_command_interval_s, args.episode_length * 0.02),
+        )
         teacher_env = make_brax_env_3d(teacher_task, reward_config=reward_config, cem_reference=reference, seed=args.seed)
         observation_env = make_env(args.seed, 0.0)
         pool_kwargs = dict(min_steps=args.snapshot_warmup_min_steps,
@@ -523,7 +601,7 @@ def main(argv=None):
             teacher_env, observation_env, count=args.eval_snapshot_pool_size, seed=args.seed + 40000, **pool_kwargs)
         snapshot_summary = {"training": train_pool_summary, "evaluation": eval_pool_summary}
         if args.handoff_bank is not None:
-            from curl_robot_2d_mjx.rolling_student_snapshot_pool import (
+            from dillo_mjx.rolling_student_snapshot_pool import (
                 build_handoff_snapshot_pool, append_handoff_pool)
             def add_handoff(mature, seed, evaluation):
                 n = max(1, round(mature[1].shape[0] * args.handoff_fraction / (1-args.handoff_fraction)))
@@ -544,12 +622,25 @@ def main(argv=None):
     train_sampling_cdf = None
     sampling_summary = {"mode": "uniform"}
     if train_pool is not None and args.snapshot_sampling == "tracking_focus":
-        from curl_robot_2d_mjx.rolling_student_snapshot_pool import tracking_focus_snapshot_cdf
+        from dillo_mjx.rolling_student_snapshot_pool import tracking_focus_snapshot_cdf
         train_sampling_cdf, sampling_summary = tracking_focus_snapshot_cdf(
             train_pool, speed_min=args.forward_command_min_m_s, speed_max=args.forward_command_max_m_s)
         print(f"[training snapshot sampling] {sampling_summary}", flush=True)
-    train_env = make_env(args.seed, args.observation_noise_scale, train_pool, train_sampling_cdf)
-    eval_env = make_env(args.seed + 10_000, args.observation_noise_scale, eval_pool)
+    train_env = make_env(
+        args.seed,
+        args.observation_noise_scale,
+        train_pool,
+        train_sampling_cdf,
+        resample_commands=args.resample_commands_on_reset,
+        deceleration_probability=args.deceleration_command_probability,
+    )
+    eval_env = make_env(
+        args.seed + 10_000,
+        args.observation_noise_scale,
+        eval_pool,
+        resample_commands=args.resample_commands_on_reset,
+        deceleration_probability=args.deceleration_command_probability,
+    )
     if train_env.observation_size != {
         "state": ROLLING_DEPLOY_OBSERVATION_SIZE_3D,
         "privileged_state": critic_observation_size,
@@ -642,7 +733,7 @@ def main(argv=None):
     controller_config = student_controller_config(train_env.mj_model)
     controller_config['forward_velocity_frame'] = task.forward_velocity_frame
     if args.handoff_bank is not None:
-        from curl_robot_2d_mjx.rolling_student_snapshot_pool import read_handoff_bank, handoff_split_indices
+        from dillo_mjx.rolling_student_snapshot_pool import read_handoff_bank, handoff_split_indices
         handoff_bank, _ = read_handoff_bank(args.handoff_bank)
         training_rows, _ = handoff_split_indices(handoff_bank['trajectory_id'])
         controller_config['export_contract'] = 'rolling_command_ppo_36x20_heading_handoff_v3'
@@ -778,7 +869,7 @@ def main(argv=None):
         json.dump(controller_config, handle, indent=2)
         handle.write("\n")
 
-    from curl_robot_2d_mjx.rolling_ppo_diagnostics import make_fixed_evaluator, write_json
+    from dillo_mjx.rolling_ppo_diagnostics import make_fixed_evaluator, write_json
     fixed_evaluate = None
     fixed_history = []
     if args.fixed_eval_envs:
@@ -845,7 +936,7 @@ def main(argv=None):
                 -item["yaw_mae_rad_s"]))
             selection = 'Highest fixed-panel success, then lowest steady vx MAE, then yaw MAE; requires independent validation.'
             if args.checkpoint_selection == 'handoff_speed':
-                from curl_robot_2d_mjx.rolling_speed_tracking import select_speed_checkpoint
+                from dillo_mjx.rolling_speed_tracking import select_speed_checkpoint
                 best = select_speed_checkpoint(fixed_history, args.tracking_success_drop)
                 selection = ('Lowest handoff 1s-window vx MAE among checkpoints retaining baseline success '
                              'and each reset source full-horizon rate within '+str(args.tracking_success_drop)+
@@ -873,7 +964,7 @@ def main(argv=None):
                       f"  reset_sources={record['tracking_by_reset_source']}", flush=True)
             if (not args.eval_only and not args.no_performance_stop
                     and args.checkpoint_selection == 'handoff_speed' and step > 0):
-                from curl_robot_2d_mjx.rolling_speed_tracking import exploration_should_stop
+                from dillo_mjx.rolling_speed_tracking import exploration_should_stop
                 if exploration_should_stop(fixed_history, drop=args.exploration_stop_drop,
                         patience=args.exploration_stop_patience, warmup_steps=args.exploration_warmup_steps):
                     write_json(args.out/'stopped.json', {'reason':'persistent survival regression after exploration warmup',
@@ -944,7 +1035,7 @@ def main(argv=None):
         flush=True,
     )
     started = time.perf_counter()
-    from curl_robot_2d_mjx.rolling_ppo_gradient_diagnostics import train_with_gradient_diagnostics
+    from dillo_mjx.rolling_ppo_gradient_diagnostics import train_with_gradient_diagnostics
     _, final_params, final_metrics = train_with_gradient_diagnostics(
         ppo, enabled=args.gradient_diagnostics,
         environment=train_env,
@@ -995,7 +1086,9 @@ def main(argv=None):
         controller_config,
         activation="elu",
         observation_history=20,
+        normalization="batchnorm",
     )
+    rtneural["joint_names"] = list(HARDWARE_CONTROLLER_JOINT_NAMES_3D)
     with (args.out / "student_rtneural.json").open(
         "w", encoding="utf-8"
     ) as handle:

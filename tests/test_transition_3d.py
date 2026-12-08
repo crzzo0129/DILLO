@@ -14,7 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from curl_robot_2d_mjx.config_transition_3d import (
+from dillo_mjx.config_transition_3d import (
     TRANSITION_ACTION_SIZE_3D,
     TRANSITION_ACTOR_OBSERVATION_SIZE_3D,
     TRANSITION_CRITIC_OBSERVATION_SIZE_3D,
@@ -26,26 +26,26 @@ from curl_robot_2d_mjx.config_transition_3d import (
     transition_curriculum_config_3d,
     validate_transition_config_3d,
 )
-from curl_robot_2d_mjx.environment_transition_3d import (
+from dillo_mjx.environment_transition_3d import (
     TRANSITION_KEYFRAME_NAMES_3D,
     TRANSITION_MODEL_PATH_3D,
     transition_reference_ctrl_3d,
 )
-from curl_robot_2d_mjx.transition_initialization_3d import (
+from dillo_mjx.transition_initialization_3d import (
     walking_start_state_3d, transition_target_ctrl_3d,
     transition_action_from_ctrl_3d, save_roll_snapshots_3d,
     load_roll_snapshots_3d,
 )
-from curl_robot_2d_mjx.environment_walking_3d import (
+from dillo_mjx.environment_walking_3d import (
     WALKING_JOINT_NAMES_3D, validate_walking_morphology_3d,
 )
-from curl_robot_2d_mjx.environment_3d import apply_physics_options_3d
-from curl_robot_2d_mjx.reward_transition_3d import (
+from dillo_mjx.environment_3d import apply_physics_options_3d
+from dillo_mjx.reward_transition_3d import (
     TRANSITION_REWARD_TERM_NAMES_3D,
     Transition3DRewardConfig,
     reward_terms_transition_3d,
 )
-from curl_robot_2d_mjx.supervisor_transition_3d import (
+from dillo_mjx.supervisor_transition_3d import (
     PolicyRoute3D,
     RollToWalkSupervisor3D,
     ThreePolicyController3D,

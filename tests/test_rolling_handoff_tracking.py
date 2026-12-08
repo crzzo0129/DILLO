@@ -6,9 +6,9 @@ import unittest
 
 import numpy as np
 
-from curl_robot_2d_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D
-from curl_robot_2d_mjx.rolling_speed_tracking import heading_displacement, takeover_commands
-from curl_robot_2d_mjx.rolling_student_snapshot_pool import read_handoff_bank, handoff_split_indices
+from dillo_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D
+from dillo_mjx.rolling_speed_tracking import heading_displacement, takeover_commands
+from dillo_mjx.rolling_student_snapshot_pool import read_handoff_bank, handoff_split_indices
 
 
 class HandoffTrackingTest(unittest.TestCase):

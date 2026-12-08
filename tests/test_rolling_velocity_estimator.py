@@ -7,7 +7,7 @@ import unittest
 
 import numpy as np
 
-from curl_robot_2d_mjx.rolling_velocity_estimator import (
+from dillo_mjx.rolling_velocity_estimator import (
     EstimatorConfig, MotionLabeler, ObservationHistory, RollingVelocityEstimator,
     prepare_dataset, save_estimator, split_episodes,
 )
@@ -227,7 +227,7 @@ class CEMCollectionTest(unittest.TestCase):
     def test_nominal_target_matches_existing_cem_replay(self):
         from scripts import collect_rolling_velocity_data as collector
         from scripts import evaluate_3d_symmetric_cem_reference as bridge
-        from curl_robot_2d_mjx.cem_reference import load_cem_reference
+        from dillo_mjx.cem_reference import load_cem_reference
         bridge.activate_planar_geometry(bridge.PUPPER_ORIGINAL_SHELL_60_PARAMETERS)
         reference = load_cem_reference(collector.DEFAULT_CONTROLLER)
         compact = np.zeros(12)
@@ -241,7 +241,7 @@ class CEMCollectionTest(unittest.TestCase):
     def test_cem_action_is_actual_clipped_motor_target(self):
         from scripts import collect_rolling_velocity_data as collector
         from scripts import evaluate_3d_symmetric_cem_reference as bridge
-        from curl_robot_2d_mjx.cem_reference import load_cem_reference
+        from dillo_mjx.cem_reference import load_cem_reference
         bridge.activate_planar_geometry(bridge.PUPPER_ORIGINAL_SHELL_60_PARAMETERS)
         reference = load_cem_reference(collector.DEFAULT_CONTROLLER)
         compact = np.tile([.1, .2, .5], 4)

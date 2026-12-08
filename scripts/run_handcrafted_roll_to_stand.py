@@ -16,9 +16,9 @@ import time
 import mujoco
 import numpy as np
 
-from curl_robot_2d.model_3d import JOINT_NAMES_3D
-from curl_robot_2d.parameters import PUPPER_ORIGINAL_SHELL_60_PARAMETERS
-from curl_robot_2d_mjx.cem_reference import advance_oscillator, load_cem_reference
+from dillo.model_3d import JOINT_NAMES_3D
+from dillo.parameters import PUPPER_ORIGINAL_SHELL_60_PARAMETERS
+from dillo_mjx.cem_reference import advance_oscillator, load_cem_reference
 from scripts.evaluate_3d_symmetric_cem_reference import activate_planar_geometry
 from scripts.view_3d_cem_reference import _target_for_phase
 
