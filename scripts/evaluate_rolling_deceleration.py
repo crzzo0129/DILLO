@@ -97,14 +97,12 @@ def parse_args(argv=None):
     return args
 
 
-def _load_student_policy_fn(path: Path, hidden_layers):
-    import jax
-    import jax.nn as jnn
+def _load_student_weights(path: Path, hidden_layers):
     import jax.numpy as jp
     from brax.io import model as model_io
 
     ckpt = model_io.load_params(path)
-    normalizer, student_params = ckpt[0], jax.tree_util.tree_map(jp.asarray, ckpt[1])
+    normalizer, student_params = ckpt[0], ckpt[1]
     mean = jp.asarray(np.asarray(normalizer["mean"], dtype=np.float32))
     std = jp.asarray(np.asarray(normalizer["std"], dtype=np.float32))
     if mean.shape != (ROLLING_DEPLOY_OBSERVATION_SIZE_3D,) or std.shape != mean.shape:
@@ -113,17 +111,31 @@ def _load_student_policy_fn(path: Path, hidden_layers):
     head_name = controller_student_output_layer_name_3d(
         student_params, hidden_layers=tuple(hidden_layers)
     )
+    hidden = tuple(
+        (jp.asarray(layers[f"hidden_{idx}"]["kernel"]), jp.asarray(layers[f"hidden_{idx}"]["bias"]))
+        for idx in range(len(hidden_layers))
+    )
+    head = (jp.asarray(layers[head_name]["kernel"]), jp.asarray(layers[head_name]["bias"]))
+    return (mean, std, hidden, head)
 
-    def apply_action(obs_batch):
-        x = (obs_batch - mean) / std
-        for idx in range(len(hidden_layers)):
-            layer = layers[f"hidden_{idx}"]
-            x = jnn.elu(x @ layer["kernel"] + layer["bias"])
-        head = layers[head_name]
-        ctrl_action = jp.tanh(x @ head["kernel"] + head["bias"])
-        return controller_action_to_effective_action_3d(jp, ctrl_action)
 
-    return jax.jit(apply_action)
+def _apply_student_weights(obs_batch, weights):
+    import jax.nn as jnn
+    import jax.numpy as jp
+
+    mean, std, hidden, head = weights
+    x = (obs_batch - mean) / std
+    for kernel, bias in hidden:
+        x = jnn.elu(x @ kernel + bias)
+    ctrl_action = jp.tanh(x @ head[0] + head[1])
+    return controller_action_to_effective_action_3d(jp, ctrl_action)
+
+
+def _load_student_policy_fn(path: Path, hidden_layers):
+    import jax
+
+    weights = _load_student_weights(path, hidden_layers)
+    return jax.jit(lambda obs_batch: _apply_student_weights(obs_batch, weights))
 
 
 def _override_commands(initial, v_seq_batch, yaw_seq_batch, task, env=None):
@@ -265,6 +277,7 @@ def main(argv=None):
         args.controller, reference_weight=1.0, minimum_residual_gain=0.15
     )
     dummy_args = SimpleNamespace(
+        command_conditioned=True,
         forward_command_min_m_s=0.45,
         forward_command_max_m_s=0.75,
         turn_command_min_rad_s=0.02,
@@ -273,11 +286,9 @@ def main(argv=None):
         command_interval_s=2.5,
         steering_calibration=args.steering_calibration,
         forward_velocity_frame="heading",
-        stand_startup_mode="none",
-        stand_startup_seconds=0.0,
-        rolling_start_time_s=0.0,
-        stand_action_scale=0.0,
-        startup_action_ramp_s=0.0,
+        reset_pose="compact",
+        stand_hold_s=0.2,
+        stand_to_compact_s=1.0,
     )
     base_task = with_stand_startup(
         _task(
@@ -296,7 +307,7 @@ def main(argv=None):
         forward_velocity_frame="heading",
         handoff_speed_slew_m_s2=0.0,
         handoff_initial_speed_max_m_s=1.05,
-        command_interval_s=2.5,
+        turn_command_interval_s=2.5,
     )
     reward_config = Rolling3DRewardConfig(
         forward_velocity=6.0,
@@ -379,7 +390,6 @@ def main(argv=None):
 
     reset_keys = jax.random.split(jax.random.PRNGKey(args.seed + 90_000), count)
     scenario_initials = {}
-    scenario_step_fn = {}
     for name, env, v_seq, y_seq in scenarios:
         init_state = jax.jit(jax.vmap(env.reset))(reset_keys)
         init_state = _override_commands(
@@ -391,37 +401,37 @@ def main(argv=None):
         )
         jax.block_until_ready(init_state)
         scenario_initials[name] = init_state
-        scenario_step_fn[name] = jax.jit(jax.vmap(env.step))
+
+    shared_step_batch = jax.jit(jax.vmap(handoff_env.step))
+
+    @jax.jit
+    def _rollout(s0, weights):
+        def _step(carry, _):
+            state, active = carry
+            action = _apply_student_weights(state.obs["state"], weights)
+            nxt = shared_step_batch(state, action)
+            row = {
+                "active": active.astype(jp.float32),
+                "failed": nxt.metrics["failed"],
+                "turns_step": nxt.metrics["roll_progress_rad"] / (2.0 * jp.pi),
+                "vx": nxt.metrics["forward_velocity_m_s"],
+                "v_cmd": nxt.metrics["forward_velocity_command"],
+                "yaw": nxt.metrics["rolling_axis_heading_rate_rad_s"],
+                "yaw_cmd": nxt.metrics["yaw_rate_command_rad_s"],
+            }
+            next_active = active & (nxt.done < 0.5)
+            return (nxt, next_active), row
+
+        _, trace = jax.lax.scan(
+            _step, (s0, jp.ones((count,), dtype=jp.bool_)), None, length=args.episode_length
+        )
+        return trace
 
     def run_policy(label, policy_path):
-        policy_fn = _load_student_policy_fn(policy_path, args.hidden_layers)
+        weights = _load_student_weights(policy_path, args.hidden_layers)
         results = {}
         for name, _, _, _ in scenarios:
-            init_state = scenario_initials[name]
-            step_batch = scenario_step_fn[name]
-
-            @jax.jit
-            def _rollout(s0):
-                def _step(carry, _):
-                    state, active = carry
-                    action = policy_fn(state.obs["state"])
-                    nxt = step_batch(state, action)
-                    row = {
-                        "active": active.astype(jp.float32),
-                        "failed": nxt.metrics["failed"],
-                        "turns_step": nxt.metrics["roll_progress_rad"] / (2.0 * jp.pi),
-                        "vx": nxt.metrics["forward_velocity_m_s"],
-                        "v_cmd": nxt.metrics["forward_velocity_command"],
-                        "yaw": nxt.metrics["rolling_axis_heading_rate_rad_s"],
-                        "yaw_cmd": nxt.metrics["yaw_rate_command_rad_s"],
-                    }
-                    next_active = active & (nxt.done < 0.5)
-                    return (nxt, next_active), row
-
-                _, trace = jax.lax.scan(_step, (s0, jp.ones((count,), dtype=jp.bool_)), None, length=args.episode_length)
-                return trace
-
-            raw = jax.device_get(_rollout(init_state))
+            raw = jax.device_get(_rollout(scenario_initials[name], weights))
             trace = {k: np.swapaxes(np.asarray(v), 0, 1) for k, v in raw.items()}
             results[name] = _summarize_trace(trace, name, args.minimum_success_turns, dt)
         return results

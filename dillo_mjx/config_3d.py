@@ -83,6 +83,13 @@ class Rolling3DConfig:
     reference_ramp_duration_s: float = 0.25
     reference_startup_boost: float = 0.0
     reference_startup_boost_duration_s: float = 0.25
+    reference_speed_feedback_enabled: bool = False
+    reference_speed_ema_tau_s: float = 0.06
+    reference_brake_gain: float = 3.2
+    reference_accel_gain: float = 3.0
+    reference_min_brake_scale: float = -0.10
+    reference_yaw_feedback_gain: float = 0.45
+    reference_yaw_ema_tau_s: float = 0.16
     residual_pair_differential_scale: float | None = None
     lateral_reflex_gain: float = 0.0
     lateral_reflex_position_gain: float = 2.0
@@ -248,6 +255,26 @@ def validate_3d_config(config: Rolling3DConfig) -> None:
         config.reference_startup_boost_duration_s,
         "reference_startup_boost_duration_s",
     )
+    if not isinstance(config.reference_speed_feedback_enabled, bool):
+        raise ValueError("reference_speed_feedback_enabled must be boolean")
+    for value, name in (
+        (config.reference_speed_ema_tau_s, "reference_speed_ema_tau_s"),
+        (config.reference_yaw_ema_tau_s, "reference_yaw_ema_tau_s"),
+    ):
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError(f"{name} must be finite and positive")
+    for value, name in (
+        (config.reference_brake_gain, "reference_brake_gain"),
+        (config.reference_accel_gain, "reference_accel_gain"),
+        (config.reference_yaw_feedback_gain, "reference_yaw_feedback_gain"),
+    ):
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+    if (
+        not math.isfinite(config.reference_min_brake_scale)
+        or not -1.0 <= config.reference_min_brake_scale <= 0.36
+    ):
+        raise ValueError("reference_min_brake_scale must be finite and in [-1.0, 0.36]")
     if config.residual_pair_differential_scale is not None:
         if (
             not math.isfinite(config.residual_pair_differential_scale)

@@ -271,6 +271,9 @@ def parse_args(argv=None):
             args.updates_per_batch = 1
         if not _flag_set("--reward-scaling"):
             args.reward_scaling = 0.1
+        if not _flag_set("--bootstrap-on-timeout") and not _flag_set("--no-bootstrap-on-timeout"):
+            if abs(args.reward_scaling - 1.0) > 1e-12:
+                args.bootstrap_on_timeout = False
         if args.reset_policy_std is None:
             args.reset_policy_std = not (args.critic_only or args.eval_only)
     if args.reset_policy_std is None:

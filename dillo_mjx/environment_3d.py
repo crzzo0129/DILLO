@@ -1109,6 +1109,7 @@ def make_brax_env_3d(
         cem_controller_path_3d(task.geometry)
     )
     steering_table = None
+    calibrated_steering_prior = None
     if task.steering_calibration_path:
         from dillo_mjx.steering_calibration import (
             load_steering_calibration, calibrated_steering_prior,
@@ -1817,6 +1818,8 @@ def make_brax_env_3d(
                 "previous_root_y": data.qpos[1],
                 "cumulative_forward_distance_m": jp.zeros((), dtype=jp.float32),
                 "ema_forward_velocity": initial_forward_speed,
+                "fast_forward_velocity": initial_forward_speed,
+                "ema_heading_rate": jp.zeros((), dtype=jp.float32),
                 "handoff_snapshot": jp.zeros((), dtype=jp.float32),
                 "handoff_start_speed": forward_velocity_command,
                 "cumulative_rotation": jp.zeros((), dtype=jp.float32),
@@ -1990,6 +1993,73 @@ def make_brax_env_3d(
                 if task.forward_velocity_frame == "heading" else forward_velocity_command)
             applied_yaw_command = (state.info["yaw_rate_command"]
                 if task.forward_velocity_frame == "heading" else yaw_rate_command)
+            effective_command_scale = forward_command_scale
+            effective_steering_prior = steering_prior
+            if task.reference_speed_feedback_enabled:
+                prev_fast_v = state.info.get(
+                    "fast_forward_velocity",
+                    state.info.get("ema_forward_velocity", applied_forward_command),
+                )
+                prev_yaw_ema = state.info.get(
+                    "ema_heading_rate", state.info["rolling_axis_heading_rate"]
+                )
+                nom_scale = (
+                    forward_command_to_target_scale_3d(jp, applied_forward_command)
+                    if (
+                        task.forward_command_enabled
+                        or task.forward_command_fixed_m_s is not None
+                    )
+                    else jp.asarray(task.reference_action_scale, dtype=jp.float32)
+                )
+                v_err = prev_fast_v - applied_forward_command
+                effective_command_scale = jp.where(
+                    v_err > 0.0,
+                    jp.clip(
+                        nom_scale - task.reference_brake_gain * v_err,
+                        task.reference_min_brake_scale,
+                        FORWARD_COMMAND_MAX_SCALE,
+                    ),
+                    jp.clip(
+                        nom_scale - task.reference_accel_gain * v_err,
+                        FORWARD_COMMAND_MIN_SCALE,
+                        FORWARD_COMMAND_MAX_SCALE,
+                    ),
+                )
+                if task.reference_yaw_feedback_gain > 0.0:
+                    turning_now = jp.abs(applied_yaw_command) > 1e-3
+                    yaw_eff = jp.where(
+                        turning_now,
+                        jp.clip(
+                            applied_yaw_command
+                            + task.reference_yaw_feedback_gain
+                            * (applied_yaw_command - prev_yaw_ema),
+                            -0.08,
+                            0.08,
+                        ),
+                        0.0,
+                    )
+                    v_steer = jp.clip(
+                        prev_fast_v,
+                        task.forward_command_min_m_s,
+                        task.forward_command_max_m_s,
+                    )
+                    if steering_table is not None:
+                        effective_steering_prior = calibrated_steering_prior(
+                            jp, steering_table, v_steer, yaw_eff
+                        )
+                    else:
+                        effective_steering_prior = steering_prior_3d(
+                            jp,
+                            yaw_eff,
+                            task.turn_command_k_turn,
+                            task.turn_command_prior_clip,
+                            residual_gain=reference_settings.residual_gain,
+                            differential_scale=(
+                                1.0
+                                if task.residual_pair_differential_scale is None
+                                else task.residual_pair_differential_scale
+                            ),
+                        )
 
             def reference_physics_step(carry, _):
                 current_data, current_phase, current_rolling_phase = carry
@@ -2013,10 +2083,10 @@ def make_brax_env_3d(
                     self._scaled_reference_action_8d(
                         next_phase,
                         controller_time,
-                        forward_command_scale,
+                        effective_command_scale,
                     )
                     + rolling_ramp_3d(jp, controller_time, task)
-                    * steering_prior,
+                    * effective_steering_prior,
                     -1.0,
                     1.0,
                 )
@@ -2178,6 +2248,11 @@ def make_brax_env_3d(
             ema_forward_velocity = (
                 (1.0 - ema_alpha) * prev_ema_v + ema_alpha * forward_velocity_m_s
             )
+            fast_alpha = control_dt / (task.reference_speed_ema_tau_s + control_dt)
+            prev_fast_v = state.info.get("fast_forward_velocity", forward_velocity_m_s)
+            fast_forward_velocity = (
+                (1.0 - fast_alpha) * prev_fast_v + fast_alpha * forward_velocity_m_s
+            )
             angular_velocity_y = jp.abs(data.qvel[4])
             rotation_progress = angular_velocity_y * control_dt
             cumulative_rotation = (
@@ -2236,6 +2311,12 @@ def make_brax_env_3d(
                     state.info["previous_rolling_axis_heading"],
                 )
                 / control_dt
+            )
+            yaw_ema_alpha = control_dt / (task.reference_yaw_ema_tau_s + control_dt)
+            prev_ema_yaw = state.info.get("ema_heading_rate", rolling_axis_heading_rate)
+            ema_heading_rate = (
+                (1.0 - yaw_ema_alpha) * prev_ema_yaw
+                + yaw_ema_alpha * rolling_axis_heading_rate
             )
             stability_cost = stability_error_cost_3d(
                 jp,
@@ -2440,6 +2521,8 @@ def make_brax_env_3d(
                 "initial_root_y": corridor_y,
                 "initial_rolling_axis_heading": corridor_psi,
                 "ema_forward_velocity": ema_forward_velocity,
+                "fast_forward_velocity": fast_forward_velocity,
+                "ema_heading_rate": ema_heading_rate,
                 "forward_velocity_command": forward_velocity_command,
                 "forward_command_scale": forward_command_scale,
                 "yaw_rate_command": yaw_rate_command,

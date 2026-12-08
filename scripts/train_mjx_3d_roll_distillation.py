@@ -17,6 +17,7 @@ import json
 import math
 from contextlib import nullcontext
 from pathlib import Path
+import sys
 import time
 
 import numpy as np
@@ -156,6 +157,26 @@ def parse_args(argv=None):
                         help="Validated speed/yaw steering table; enables elevation-only tilt for commanded turns")
     parser.add_argument("--command-interval-s", type=float, default=10.0,
                         help="command hold duration; keep >= episode duration for fixed-command teacher trajectories")
+    parser.add_argument("--forward-velocity-frame", choices=("world", "heading"), default="world")
+    parser.add_argument("--terminate-lateral-drift-m", type=float, default=None,
+                        help="override lateral drift termination threshold in meters (default keeps config_3d 0.20 m)")
+    parser.add_argument("--handoff-bank", type=Path, default=None,
+                        help="NPZ from collect_rolling_handoff_bank; enables cached mature+handoff reset mix for DAgger")
+    parser.add_argument("--handoff-fraction", type=float, default=0.5)
+    parser.add_argument("--snapshot-pool-size", type=int, default=512)
+    parser.add_argument("--deceleration-command-probability", type=float, default=0.0,
+                        help="probability of forcing a lower segment-0 speed command when resampling mixed-pool resets")
+    parser.add_argument("--feedback-cem-teacher", action="store_true",
+                        help="enable closed-loop heading-speed and yaw-rate feedback on the CEM reference teacher")
+    parser.add_argument("--reference-brake-gain", type=float, default=3.2)
+    parser.add_argument("--reference-accel-gain", type=float, default=3.0)
+    parser.add_argument("--reference-min-brake-scale", type=float, default=-0.10)
+    parser.add_argument("--reference-speed-ema-tau-s", type=float, default=0.06)
+    parser.add_argument("--reference-yaw-feedback-gain", type=float, default=0.45)
+    parser.add_argument("--save-every", type=int, default=0,
+                        help="save intermediate action-only checkpoints every N DAgger updates")
+    parser.add_argument("--deceleration-recipe", action="store_true",
+                        help="apply closed-loop braking CEM teacher + variable 2.5s command + mixed handoff DAgger defaults")
     parser.add_argument("--random-cem-snapshots", action="store_true",
                         help="start BC and DAgger rollouts after a random CEM-teacher warmup")
     parser.add_argument("--snapshot-warmup-min-steps", type=int, default=20)
@@ -300,9 +321,48 @@ def parse_args(argv=None):
         choices=("auto", "egl", "glfw", "osmesa", "disable"),
         default="disable",
     )
-    args = parser.parse_args(argv)
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+
+    def _flag_set(flag: str) -> bool:
+        return any(tok == flag or tok.startswith(flag + "=") for tok in raw_argv)
+
+    args = parser.parse_args(raw_argv)
+    if args.deceleration_recipe:
+        args.command_conditioned = True
+        args.teacher_explicit_phase_observation = False
+        args.random_cem_snapshots = True
+        args.feedback_cem_teacher = True
+        if not _flag_set("--forward-velocity-frame"):
+            args.forward_velocity_frame = "heading"
+        if not _flag_set("--command-interval-s"):
+            args.command_interval_s = 2.5
+        if args.terminate_lateral_drift_m is None:
+            args.terminate_lateral_drift_m = 0.50
+        if not _flag_set("--deceleration-command-probability"):
+            args.deceleration_command_probability = 0.5
+        if not _flag_set("--save-every"):
+            args.save_every = 1000
     if args.steering_calibration is not None and not args.command_conditioned:
         parser.error("--steering-calibration requires --command-conditioned")
+    if args.handoff_bank is not None:
+        if not args.handoff_bank.is_file():
+            parser.error(f"handoff bank does not exist: {args.handoff_bank}")
+        if not args.command_conditioned or args.teacher_explicit_phase_observation:
+            parser.error("--handoff-bank requires --command-conditioned and --no-teacher-explicit-phase-observation")
+        if args.forward_velocity_frame != "heading":
+            parser.error("--handoff-bank requires --forward-velocity-frame heading")
+        if args.terrain_enabled:
+            parser.error("--handoff-bank currently supports flat ground (terrain disabled)")
+    if not math.isfinite(args.handoff_fraction) or not 0.0 < args.handoff_fraction < 1.0:
+        parser.error("--handoff-fraction must be in (0, 1)")
+    if args.snapshot_pool_size < 4:
+        parser.error("--snapshot-pool-size must be >= 4")
+    if not math.isfinite(args.deceleration_command_probability) or not 0.0 <= args.deceleration_command_probability <= 1.0:
+        parser.error("--deceleration-command-probability must be in [0, 1]")
+    if args.terminate_lateral_drift_m is not None and (not math.isfinite(args.terminate_lateral_drift_m) or args.terminate_lateral_drift_m <= 0.0):
+        parser.error("--terminate-lateral-drift-m must be finite and positive")
+    if args.save_every < 0:
+        parser.error("--save-every must be nonnegative")
     if args.teacher_source is None:
         args.teacher_source = "privileged" if args.teacher is not None else "cem"
     if args.controller is None:
@@ -329,8 +389,10 @@ def parse_args(argv=None):
         parser.error("snapshot refresh and segment steps must be positive")
     if args.num_devices < 1 or args.envs % args.num_devices or args.eval_envs % args.num_devices:
         parser.error("--num-devices must be positive and divide --envs and --eval-envs")
-    if args.num_devices > 1 and (args.deploy_dr or args.terrain_enabled):
-        parser.error("multi-device distillation currently supports nominal flat physics only")
+    if args.num_devices > 1 and args.terrain_enabled:
+        parser.error("multi-device distillation currently supports flat physics only")
+    if args.num_devices > 1 and args.deploy_dr and args.handoff_bank is None:
+        parser.error("multi-device distillation with --deploy-dr requires --handoff-bank")
     if not math.isfinite(args.learning_rate) or args.learning_rate <= 0.0:
         parser.error("--learning-rate must be finite and positive")
     if (
@@ -403,10 +465,14 @@ def parse_args(argv=None):
             parser.error("snapshot warmup must satisfy 20 <= min <= max")
         if args.snapshot_warmup_max_steps + args.snapshot_segment_steps > args.episode_length:
             parser.error("snapshot max warmup + segment steps must not exceed episode length")
-        if args.command_interval_s < args.episode_length * 0.02:
-            parser.error("random snapshot training currently requires commands fixed for the full episode")
-        if args.deploy_dr or args.terrain_enabled or args.reset_pose != "compact":
-            parser.error("random CEM snapshots currently require nominal flat compact-reset training")
+        if args.handoff_bank is None:
+            if args.command_interval_s < args.episode_length * 0.02:
+                parser.error("random snapshot training currently requires commands fixed for the full episode")
+            if args.deploy_dr or args.terrain_enabled or args.reset_pose != "compact":
+                parser.error("random CEM snapshots without --handoff-bank require nominal flat compact-reset training")
+        else:
+            if args.snapshot_pool_size % args.num_devices:
+                parser.error("--snapshot-pool-size must be divisible by --num-devices")
     if args.dagger_snapshot_sampling != "uniform":
         if not args.random_cem_snapshots or args.forward_command_min_m_s >= args.forward_command_max_m_s:
             parser.error("focused DAgger sampling requires random CEM snapshots and a nonzero speed range")
@@ -522,6 +588,7 @@ def _task(
             forward_command_enabled=True,
             forward_command_min_m_s=args.forward_command_min_m_s,
             forward_command_max_m_s=args.forward_command_max_m_s,
+            forward_velocity_frame=getattr(args, "forward_velocity_frame", "world"),
             turn_command_enabled=True,
             turn_command_min_rad_s=args.turn_command_min_rad_s,
             turn_command_max_rad_s=args.turn_command_max_rad_s,
@@ -531,6 +598,18 @@ def _task(
             turn_command_interval_s=args.command_interval_s,
             steering_calibration_path=(str(args.steering_calibration)
                 if getattr(args, "steering_calibration", None) else None),
+        )
+    if args is not None and getattr(args, "terminate_lateral_drift_m", None) is not None:
+        task = replace(task, terminate_lateral_drift_m=args.terminate_lateral_drift_m)
+    if args is not None and getattr(args, "feedback_cem_teacher", False) and not direct_effective_action:
+        task = replace(
+            task,
+            reference_speed_feedback_enabled=True,
+            reference_speed_ema_tau_s=args.reference_speed_ema_tau_s,
+            reference_brake_gain=args.reference_brake_gain,
+            reference_accel_gain=args.reference_accel_gain,
+            reference_min_brake_scale=args.reference_min_brake_scale,
+            reference_yaw_feedback_gain=args.reference_yaw_feedback_gain,
         )
     return task
 
@@ -702,6 +781,7 @@ def main(argv=None):
     config["startup_actions_provided_by"] = "student_network"
     config["command_order"] = ["vx_m_s", "vy_m_s", "yaw_rate_rad_s"]
     config["command_conditioned"] = args.command_conditioned
+    config["forward_velocity_frame"] = teacher_task.forward_velocity_frame
     compact_position = jp.asarray(config["default_joint_pos"])
     frame_sigma = jp.concatenate(
         (
@@ -1274,6 +1354,20 @@ def main(argv=None):
             env,
             combined_randomization_fn,
         )
+        if len(execution.devices) > 1:
+            def _shard_sys_leaf(leaf, axis):
+                if axis == 0 and getattr(leaf, "ndim", 0) >= 1 and leaf.shape[0] == batch_size:
+                    return jax.device_put(leaf, execution.batch)
+                return jax.device_put(leaf, execution.replicated)
+
+            wrapper._sys_v = jax.tree_util.tree_map(
+                _shard_sys_leaf, wrapper._sys_v, wrapper._in_axes
+            )
+            return (
+                wrapper,
+                execution.batch_jit(wrapper.reset),
+                execution.batch_jit(wrapper.step),
+            )
         return wrapper, jax.jit(wrapper.reset), jax.jit(wrapper.step)
 
     (
@@ -1285,7 +1379,7 @@ def main(argv=None):
     )
 
     def make_active_batch_step(raw_step):
-        @jax.jit
+        @execution.batch_jit
         def step_if_active(state, action, active):
             candidate = raw_step(state, action)
 
@@ -1331,17 +1425,22 @@ def main(argv=None):
             deploy_dr_settings.action_latency_probabilities
         )
 
-        @jax.jit
-        def attach_randomization(state, key):
+        @execution.batch_jit
+        def attach_randomization(state, key, previous_controller_action=None):
             latency_key, motor_key, encoder_key = jax.random.split(key, 3)
+            applied0 = (
+                jp.zeros((batch_size, ROLLING_CONTROLLER_ACTION_SIZE_3D))
+                if previous_controller_action is None
+                else previous_controller_action
+            )
+            queue0 = jp.broadcast_to(
+                applied0[:, None, :],
+                (batch_size, 3, ROLLING_CONTROLLER_ACTION_SIZE_3D),
+            )
             info = {
                 **state.info,
-                "deploy_action_queue": jp.zeros(
-                    (batch_size, 3, ROLLING_CONTROLLER_ACTION_SIZE_3D)
-                ),
-                "deploy_applied_action": jp.zeros(
-                    (batch_size, ROLLING_CONTROLLER_ACTION_SIZE_3D)
-                ),
+                "deploy_action_queue": queue0,
+                "deploy_applied_action": applied0,
                 "deploy_latency_steps": jax.random.choice(
                     latency_key,
                     3,
@@ -1398,6 +1497,242 @@ def main(argv=None):
     attach_train_episode_randomization, transport_train_action = (
         make_episode_randomization(args.envs)
     )
+
+    train_mixed_pool = None
+    eval_mixed_pool = None
+    sample_train_mixed_batch = None
+    sample_eval_mixed_batch = None
+    if args.handoff_bank is not None:
+        from dillo_mjx.environment_3d import (
+            forward_command_to_target_scale_3d,
+            steering_prior_3d,
+        )
+        from dillo_mjx.environment_rolling_student_dr_3d import (
+            make_rolling_student_dr_env_3d,
+        )
+        from dillo_mjx.rolling_student_snapshot_pool import (
+            append_handoff_pool,
+            build_cem_snapshot_pool,
+            build_handoff_snapshot_pool,
+        )
+        from dillo_mjx.steering_calibration import calibrated_steering_prior
+        from mujoco import mjx
+
+        pool_teacher_task = replace(
+            teacher_task,
+            reference_speed_feedback_enabled=False,
+            turn_command_interval_s=max(
+                teacher_task.turn_command_interval_s,
+                args.episode_length * 0.02,
+            ),
+        )
+        pool_teacher_env = make_brax_env_3d(
+            pool_teacher_task, cem_reference=reference, seed=args.seed
+        )
+        obs_helper = make_rolling_student_dr_env_3d(
+            direct_env,
+            RollingStudentDeployDomainRandomization().scaled(0.0),
+            student_anchor_policy=lambda o: jp.zeros((8,), dtype=jp.float32),
+            student_anchor_weight=0.0,
+            observation_noise_scale=0.0,
+            command_conditioned=True,
+        )
+        pool_warmup_min = max(100, args.snapshot_warmup_min_steps)
+        pool_warmup_max = max(pool_warmup_min, args.snapshot_warmup_max_steps)
+
+        def _build_mixed_pool(mature_count, *, seed_offset, evaluation):
+            mature_p, _ = build_cem_snapshot_pool(
+                pool_teacher_env,
+                obs_helper,
+                count=mature_count,
+                seed=args.seed + seed_offset,
+                min_steps=pool_warmup_min,
+                max_steps=pool_warmup_max,
+                num_devices=args.num_devices,
+            )
+            n_handoff = max(
+                1,
+                round(
+                    mature_p[1].shape[0]
+                    * args.handoff_fraction
+                    / (1.0 - args.handoff_fraction)
+                ),
+            )
+            n_handoff = (
+                (n_handoff + args.num_devices - 1) // args.num_devices
+            ) * args.num_devices
+            handoff_p, _ = build_handoff_snapshot_pool(
+                direct_env,
+                args.handoff_bank,
+                count=n_handoff,
+                seed=args.seed + seed_offset + 20_000,
+                evaluation=evaluation,
+                num_devices=args.num_devices,
+            )
+            merged = append_handoff_pool(mature_p, handoff_p)
+            return jax.device_put(
+                jax.tree_util.tree_map(jp.asarray, merged),
+                execution.replicated,
+            )
+
+        if not args.eval_only:
+            train_mixed_pool = _build_mixed_pool(
+                args.snapshot_pool_size, seed_offset=30_000, evaluation=False
+            )
+        eval_pool_count = (
+            (max(args.eval_envs, 128) + args.num_devices - 1) // args.num_devices
+        ) * args.num_devices
+        eval_mixed_pool = _build_mixed_pool(
+            eval_pool_count, seed_offset=40_000, evaluation=True
+        )
+
+        def _make_mixed_sampler(pool, batch_size, env_wrapper, raw_env):
+            pool_size = int(pool[1].shape[0])
+            n_seg = raw_env.num_command_segments
+            v_min = float(raw_env.config.forward_command_min_m_s)
+            v_max = float(raw_env.config.forward_command_max_m_s)
+            decel_prob = float(args.deceleration_command_probability)
+            straight_limit = float(raw_env.config.turn_command_straight_fraction)
+            left_limit = straight_limit + float(raw_env.config.turn_command_left_fraction)
+            yaw_min = float(raw_env.config.turn_command_min_rad_s)
+            yaw_max = float(raw_env.config.turn_command_max_rad_s)
+            steering_table = getattr(raw_env, "steering_table", None)
+
+            def _resample_one(key, data_i, psi0):
+                k_fwd, k_dflag, k_dval, k_tuni, k_tmag = jax.random.split(key, 5)
+                v_seq = jax.random.uniform(
+                    k_fwd, shape=(n_seg,), minval=v_min, maxval=v_max
+                )
+                if decel_prob > 0.0:
+                    if raw_env.config.forward_velocity_frame == "heading":
+                        v0_phys = data_i.qvel[0] * jp.cos(psi0) + data_i.qvel[1] * jp.sin(psi0)
+                    else:
+                        v0_phys = data_i.qvel[0]
+                    decel_active = jax.random.uniform(k_dflag) < decel_prob
+                    decel_hi = jp.maximum(v_min, jp.minimum(v0_phys - 0.15, v_max))
+                    v_decel = jax.random.uniform(
+                        k_dval, shape=(), minval=v_min, maxval=decel_hi
+                    )
+                    v_seq = v_seq.at[0].set(
+                        jp.where(decel_active, v_decel, v_seq[0])
+                    )
+                t_uni = jax.random.uniform(k_tuni, shape=(n_seg,))
+                t_mag = jax.random.uniform(
+                    k_tmag, shape=(n_seg,), minval=yaw_min, maxval=yaw_max
+                )
+                y_seq = jp.where(
+                    t_uni < straight_limit,
+                    0.0,
+                    jp.where(t_uni < left_limit, t_mag, -t_mag),
+                )
+                s_seq = forward_command_to_target_scale_3d(jp, v_seq)
+                if steering_table is not None:
+                    p_seq = calibrated_steering_prior(jp, steering_table, v_seq, y_seq)
+                else:
+                    p_seq = steering_prior_3d(
+                        jp, y_seq, raw_env.config.turn_command_k_turn,
+                        raw_env.config.turn_command_prior_clip,
+                    )
+                return v_seq, y_seq, s_seq, p_seq
+
+            def sample_batch(rng_key):
+                idx_key, cmd_key = jax.random.split(rng_key)
+                indices = jax.random.randint(idx_key, (batch_size,), 0, pool_size)
+                state_b, hist_b, prev_b = jax.tree_util.tree_map(
+                    lambda value: jp.take(value, indices, axis=0), pool
+                )
+                data_in = state_b.pipeline_state.replace(
+                    qacc_warmstart=jp.zeros_like(
+                        state_b.pipeline_state.qacc_warmstart
+                    )
+                )
+                if env_wrapper is not None:
+                    data_b = jax.vmap(
+                        lambda sys_i, d: mjx.forward(sys_i, d),
+                        in_axes=(env_wrapper._in_axes, 0),
+                    )(env_wrapper._sys_v, data_in)
+                else:
+                    data_b = jax.vmap(
+                        lambda d: mjx.forward(raw_env.sys, d)
+                    )(data_in)
+                cmd_keys = jax.random.split(cmd_key, batch_size)
+                v_seq_b, y_seq_b, s_seq_b, p_seq_b = jax.vmap(_resample_one)(
+                    cmd_keys, data_b, state_b.info["initial_rolling_axis_heading"]
+                )
+                v0 = v_seq_b[:, 0]
+                y0 = y_seq_b[:, 0]
+                contacts_b = jax.vmap(raw_env._contact_metrics)(data_b)
+                info_b = {
+                    **state_b.info,
+                    "step_count": jp.zeros_like(state_b.info["step_count"]),
+                    "v_cmd_sequence": v_seq_b,
+                    "yaw_cmd_sequence": y_seq_b,
+                    "scale_sequence": s_seq_b,
+                    "prior_sequence": p_seq_b,
+                    "forward_velocity_command": v0,
+                    "yaw_rate_command": y0,
+                    "forward_command_scale": s_seq_b[:, 0],
+                    "previous_same_side_foot_contact": (
+                        contacts_b["same_side_foot_count"] > 0
+                    ),
+                }
+
+                def _obs_one(d, c, inf):
+                    psi0 = inf["initial_rolling_axis_heading"]
+                    drift = (
+                        -(d.qpos[0] - inf["initial_root_x"]) * jp.sin(psi0)
+                        + (d.qpos[1] - inf["initial_root_y"]) * jp.cos(psi0)
+                        if raw_env.config.forward_velocity_frame == "heading"
+                        else d.qpos[1] - inf["initial_root_y"]
+                    )
+                    return jp.nan_to_num(
+                        raw_env._observation(
+                            d,
+                            inf["last_action"],
+                            c,
+                            axis_tilt=raw_env._rolling_axis_tilt(
+                                d, inf["yaw_rate_command"]
+                            ),
+                            reference_action_value=inf["last_reference_action"],
+                            oscillator_phase=inf["oscillator_phase"],
+                            rolling_phase=inf["rolling_phase"],
+                            action_ramp=jp.asarray(1.0, dtype=jp.float32),
+                            lateral_drift=drift,
+                            lateral_velocity_command=inf[
+                                "lateral_velocity_command"
+                            ],
+                            forward_velocity_command=inf[
+                                "forward_velocity_command"
+                            ],
+                            yaw_rate_command=inf["yaw_rate_command"],
+                            rolling_axis_heading_rate=inf[
+                                "rolling_axis_heading_rate"
+                            ],
+                        )
+                    )
+
+                obs_b = jax.vmap(_obs_one)(data_b, contacts_b, info_b)
+                hist_frames = hist_b.reshape((batch_size, ROLLING_DEPLOY_OBSERVATION_HISTORY_3D, 36))
+                hist_frames = hist_frames.at[:, :, 6].set(v0[:, None])
+                hist_frames = hist_frames.at[:, :, 7].set(0.0)
+                hist_frames = hist_frames.at[:, :, 8].set(y0[:, None])
+                hist_b = hist_frames.reshape((batch_size, ROLLING_DEPLOY_OBSERVATION_SIZE_3D))
+                state_b = state_b.replace(
+                    pipeline_state=data_b,
+                    obs=obs_b,
+                    reward=jp.zeros_like(state_b.reward),
+                    done=jp.zeros_like(state_b.done),
+                    metrics=jax.tree_util.tree_map(jp.zeros_like, state_b.metrics),
+                    info=info_b,
+                )
+                return state_b, hist_b, prev_b
+
+            return execution.batch_jit(sample_batch)
+
+        if train_mixed_pool is not None:
+            sample_train_mixed_batch = _make_mixed_sampler(
+                train_mixed_pool, args.envs, direct_train_wrapper, direct_env
+            )
 
     dagger_sampling_history = []
 
@@ -1459,10 +1794,25 @@ def main(argv=None):
         dagger_optimizer_state = dagger_optimizer.init(student_params)
         dagger_train_step = make_train_step(dagger_optimizer)
         rng, dagger_reset_key, dagger_episode_key = jax.random.split(rng, 3)
-        dagger_reset_state, dagger_reset_history, dagger_reset_previous = reset_dagger_rollout(dagger_reset_key)
+        if sample_train_mixed_batch is not None:
+            dagger_reset_state, dagger_reset_history, dagger_reset_previous = sample_train_mixed_batch(dagger_reset_key)
+        else:
+            dagger_reset_state, dagger_reset_history, dagger_reset_previous = reset_dagger_rollout(dagger_reset_key)
         dagger_state = attach_train_episode_randomization(
+            dagger_reset_state, dagger_episode_key, dagger_reset_previous
+        ) if deploy_dr_settings is not None else attach_train_episode_randomization(
             dagger_reset_state, dagger_episode_key
         )
+        if deploy_dr_settings is not None and sample_train_mixed_batch is not None:
+            hist_frames = dagger_reset_history.reshape(
+                (args.envs, ROLLING_DEPLOY_OBSERVATION_HISTORY_3D, 36)
+            )
+            hist_frames = hist_frames.at[:, :, 12:24].add(
+                dagger_state.info["encoder_bias"][:, None, :]
+            )
+            dagger_reset_history = hist_frames.reshape(
+                (args.envs, ROLLING_DEPLOY_OBSERVATION_SIZE_3D)
+            )
         dagger_history = dagger_reset_history
         dagger_previous_controller_action = dagger_reset_previous
     dagger_loss_history = []
@@ -1572,7 +1922,11 @@ def main(argv=None):
         )
         dagger_previous_controller_action = behavior_controller_action
 
-        if args.random_cem_snapshots:
+        if sample_train_mixed_batch is not None:
+            reset_state, reset_history, reset_previous = sample_train_mixed_batch(
+                reset_key
+            )
+        elif args.random_cem_snapshots:
             slot_indices = jax.random.randint(
                 reset_key, (args.envs,), 0, args.envs
             )
@@ -1584,7 +1938,24 @@ def main(argv=None):
             reset_state = direct_reset_batch(reset_keys)
             reset_history = jp.broadcast_to(initial_history, dagger_history.shape)
             reset_previous = jp.zeros_like(dagger_previous_controller_action)
-        reset_state = attach_train_episode_randomization(reset_state, reset_episode_key)
+        if deploy_dr_settings is not None:
+            reset_state = attach_train_episode_randomization(
+                reset_state, reset_episode_key, reset_previous
+            )
+            if sample_train_mixed_batch is not None:
+                hist_frames = reset_history.reshape(
+                    (args.envs, ROLLING_DEPLOY_OBSERVATION_HISTORY_3D, 36)
+                )
+                hist_frames = hist_frames.at[:, :, 12:24].add(
+                    reset_state.info["encoder_bias"][:, None, :]
+                )
+                reset_history = hist_frames.reshape(
+                    (args.envs, ROLLING_DEPLOY_OBSERVATION_SIZE_3D)
+                )
+        else:
+            reset_state = attach_train_episode_randomization(
+                reset_state, reset_episode_key
+            )
         (
             dagger_state,
             dagger_history,
@@ -1608,14 +1979,14 @@ def main(argv=None):
     # be eliminated and all reset decisions stay on device. Snapshots remain
     # paired with their observation history and previous controller action.
     reset_pool = None
-    if not args.eval_only and args.random_cem_snapshots:
+    if not args.eval_only and args.random_cem_snapshots and sample_train_mixed_batch is None:
         reset_pool = (dagger_reset_state, dagger_reset_history, dagger_reset_previous)
     dagger_started = time.perf_counter()
     last_log_time = dagger_started
     last_log_step = 0
     with timed_stage("DAgger training") if not args.eval_only else nullcontext():
         for step in range(0 if args.eval_only else args.dagger_steps):
-            if (args.random_cem_snapshots and step > 0
+            if (args.random_cem_snapshots and sample_train_mixed_batch is None and step > 0
                     and step % args.snapshot_pool_refresh_steps == 0):
                 rng, pool_key = jax.random.split(rng)
                 reset_pool = reset_dagger_rollout(pool_key)
@@ -1670,6 +2041,22 @@ def main(argv=None):
                     f"env_steps/s={record['env_steps_per_second']:.0f}",
                     flush=True,
                 )
+            if args.save_every > 0 and ((step + 1) % args.save_every == 0 or step + 1 == args.dagger_steps):
+                ckpt_dir = args.out / "checkpoints" / f"dagger_{step + 1:06d}"
+                ckpt_dir.mkdir(parents=True, exist_ok=True)
+                ckpt_deploy_params = action_only_student_params(student_params)
+                model_io.save_params(
+                    ckpt_dir / "student_params",
+                    (
+                        {
+                            "mean": np.asarray(observation_mean),
+                            "std": np.asarray(observation_std),
+                        },
+                        jax.tree_util.tree_map(np.asarray, ckpt_deploy_params),
+                        {},
+                    ),
+                )
+                print(f"[saved checkpoint] {ckpt_dir / 'student_params'}", flush=True)
 
     direct_eval_env = make_brax_env_3d(
         direct_task,
@@ -1697,7 +2084,14 @@ def main(argv=None):
     eval_reset_key, eval_episode_key = jax.random.split(eval_reset_key)
     eval_reset_keys = jax.random.split(eval_reset_key, args.eval_envs)
     eval_snapshot_manifest = None
-    if args.random_cem_snapshots:
+    if eval_mixed_pool is not None:
+        sample_eval_mixed_batch = _make_mixed_sampler(
+            eval_mixed_pool, args.eval_envs, direct_eval_wrapper, direct_eval_env
+        )
+        eval_base_state, eval_history, eval_previous_controller_action = sample_eval_mixed_batch(
+            eval_reset_key
+        )
+    elif args.random_cem_snapshots:
         cache = args.eval_snapshot_cache
         if cache is not None:
             import hashlib
@@ -1767,8 +2161,20 @@ def main(argv=None):
         flush=True,
     )
     eval_state = attach_eval_episode_randomization(
+        eval_base_state, eval_episode_key, eval_previous_controller_action
+    ) if deploy_dr_settings is not None else attach_eval_episode_randomization(
         eval_base_state, eval_episode_key
     )
+    if deploy_dr_settings is not None and eval_mixed_pool is not None:
+        eval_hist_frames = eval_history.reshape(
+            (args.eval_envs, ROLLING_DEPLOY_OBSERVATION_HISTORY_3D, 36)
+        )
+        eval_hist_frames = eval_hist_frames.at[:, :, 12:24].add(
+            eval_state.info["encoder_bias"][:, None, :]
+        )
+        eval_history = eval_hist_frames.reshape(
+            (args.eval_envs, ROLLING_DEPLOY_OBSERVATION_SIZE_3D)
+        )
     eval_active = jp.ones((args.eval_envs,), dtype=jp.bool_)
     eval_failed = jp.zeros_like(eval_active)
     eval_non_lateral_failed = jp.zeros_like(eval_active)

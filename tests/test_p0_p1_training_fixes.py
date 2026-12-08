@@ -579,6 +579,106 @@ class P0P1TrainingFixesTest(unittest.TestCase):
 
         self.assertTrue(callable(wrap_full_reset_brax_env))
 
+    def test_closed_loop_cem_config_validation_and_defaults(self):
+        from dillo_mjx.config_3d import Rolling3DConfig, validate_3d_config
+
+        default_cfg = Rolling3DConfig()
+        validate_3d_config(default_cfg)
+        self.assertFalse(default_cfg.reference_speed_feedback_enabled)
+        enabled_cfg = replace(default_cfg, reference_speed_feedback_enabled=True)
+        validate_3d_config(enabled_cfg)
+        for bad in (
+            replace(default_cfg, reference_speed_ema_tau_s=0.0),
+            replace(default_cfg, reference_brake_gain=-0.1),
+            replace(default_cfg, reference_min_brake_scale=-1.2),
+            replace(default_cfg, reference_min_brake_scale=0.5),
+            replace(default_cfg, reference_yaw_feedback_gain=-0.1),
+        ):
+            with self.assertRaises(ValueError):
+                validate_3d_config(bad)
+
+    def test_distillation_deceleration_recipe_and_ppo_bootstrap_guard(self):
+        from scripts import train_mjx_3d_roll_distillation as distill_script
+        from scripts import train_mjx_3d_roll_student_dr_ppo as ppo_script
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            student = root / "student_params"
+            controller = root / "cem.json"
+            bank = root / "handoff_bank.npz"
+            student.write_bytes(b"placeholder")
+            controller.write_text("{}", encoding="utf-8")
+            bank.write_bytes(b"placeholder")
+
+            dargs = distill_script.parse_args(
+                [
+                    "--restore-student",
+                    str(student),
+                    "--controller",
+                    str(controller),
+                    "--handoff-bank",
+                    str(bank),
+                    "--deceleration-recipe",
+                    "--deploy-dr",
+                    "--deploy-dr-strength",
+                    "0.25",
+                    "--num-devices",
+                    "2",
+                    "--envs",
+                    "1024",
+                    "--eval-envs",
+                    "256",
+                    "--out",
+                    str(root / "distill_out"),
+                ]
+            )
+            self.assertTrue(dargs.command_conditioned)
+            self.assertFalse(dargs.teacher_explicit_phase_observation)
+            self.assertEqual(dargs.forward_velocity_frame, "heading")
+            self.assertAlmostEqual(dargs.command_interval_s, 2.5)
+            self.assertAlmostEqual(dargs.terminate_lateral_drift_m, 0.50)
+            self.assertTrue(dargs.feedback_cem_teacher)
+            self.assertAlmostEqual(dargs.deceleration_command_probability, 0.5)
+            self.assertEqual(dargs.save_every, 1000)
+
+            teacher_t = distill_script._task(
+                episode_length=500, direct_effective_action=False, args=dargs
+            )
+            student_t = distill_script._task(
+                episode_length=500, direct_effective_action=True, args=dargs
+            )
+            self.assertTrue(teacher_t.reference_speed_feedback_enabled)
+            self.assertFalse(student_t.reference_speed_feedback_enabled)
+            self.assertAlmostEqual(student_t.terminate_lateral_drift_m, 0.50)
+
+            pargs = ppo_script.parse_args(
+                [
+                    str(student),
+                    "--controller",
+                    str(controller),
+                    "--command-conditioned",
+                    "--rolling-snapshots",
+                    "--deceleration-recipe",
+                    "--out",
+                    str(root / "ppo_out"),
+                ]
+            )
+            self.assertFalse(pargs.bootstrap_on_timeout)
+            pargs_explicit = ppo_script.parse_args(
+                [
+                    str(student),
+                    "--controller",
+                    str(controller),
+                    "--command-conditioned",
+                    "--rolling-snapshots",
+                    "--deceleration-recipe",
+                    "--bootstrap-on-timeout",
+                    "--out",
+                    str(root / "ppo_out2"),
+                ]
+            )
+            self.assertTrue(pargs_explicit.bootstrap_on_timeout)
+
 
 if __name__ == "__main__":
     unittest.main()

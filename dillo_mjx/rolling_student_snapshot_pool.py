@@ -115,6 +115,8 @@ def build_handoff_snapshot_pool(base_env, path, *, count, seed, evaluation=False
                 'previous_same_side_foot_contact':contacts['same_side_foot_count']>0,
                 'previous_stability_cost':stability,
                 'ema_forward_velocity':row['speed'].astype(jp.float32),
+                'fast_forward_velocity':row['speed'].astype(jp.float32),
+                'ema_heading_rate':jp.zeros((),dtype=jp.float32),
                 'handoff_snapshot':jp.asarray(1.,dtype=jp.float32),
                 'handoff_start_speed':jp.clip(row['speed'],base_env.config.forward_command_min_m_s,
                                             base_env.config.handoff_initial_speed_max_m_s)}
