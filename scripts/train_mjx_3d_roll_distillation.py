@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, replace
+import functools
 import json
 import math
 from contextlib import nullcontext
@@ -1120,7 +1121,8 @@ def main(argv=None):
     observation_std = jax.device_put(observation_std, execution.replicated)
 
     def make_train_step(current_optimizer):
-        @execution.jax.jit(
+        @functools.partial(
+            execution.jax.jit,
             in_shardings=(
                 execution.replicated,
                 execution.replicated,
