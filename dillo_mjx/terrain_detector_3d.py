@@ -243,9 +243,9 @@ class LearnedTerrainEstimator:
         *,
         ema_alpha: float = 0.15,
         rough_high: float = 0.65,
-        flat_low: float = 0.30,
+        flat_low: float = 0.15,
         rough_confirm_steps: int = 8,
-        flat_confirm_steps: int = 35,
+        flat_confirm_steps: int = 50,
     ):
         doc = json.loads(Path(json_path).read_text(encoding="utf-8"))
         if doc.get("schema") != "terrain_estimator_mlp_v1":
