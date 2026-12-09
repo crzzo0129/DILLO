@@ -16,6 +16,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import mujoco
 import numpy as np
 
+from dillo_mjx.cem_reference import load_cem_reference
 from dillo_mjx.config_3d import Rolling3DConfig, physics_profile_3d
 from dillo_mjx.deploy_terrain import RoughTerrainConfig, inject_heightfield
 from dillo_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D
@@ -25,6 +26,7 @@ from dillo_mjx.terrain_detector_3d import (
     ModeSwitchStateMachine,
     ProprioceptiveTerrainDetector,
 )
+from scripts import evaluate_3d_symmetric_cem_reference as cem_bridge
 from scripts.benchmark_terrain_boundary import (
     CONTROL_DT_S,
     DEFAULT_ROLL_XML,
@@ -175,6 +177,18 @@ def run_stage4_trial(task_args: dict) -> dict:
     s2r_crouch_phase = False
     s2r_crouch_ticks = 0
     s2r_start_q = compact_q.copy()
+    s2r_mode = str(task_args.get("s2r_mode", "cem_crouch"))
+    cem_ctrl = None
+    planar_ai = None
+    abd_ai = None
+    if s2r_mode == "cem_crouch":
+        cem_ctrl = load_cem_reference(Path(task_args["cem_controller"]))
+        cem_bridge.activate_planar_geometry(cem_bridge.PUPPER_ORIGINAL_SHELL_60_PARAMETERS)
+        planar_ai = np.asarray([model.actuator(n + "_servo").id for n in cem_bridge.JOINT_NAMES_3D], dtype=int)
+        abd_ai = ai[[0, 3, 6, 9]]
+    cem_phase = 0.0
+    cem_rolling_ph = 0.0
+    cem_ticks = 0
     handoff = None
     s2r_window_ticks = 0
     startup_history = None
@@ -210,17 +224,29 @@ def run_stage4_trial(task_args: dict) -> dict:
                     rolled = 0.0
                     prev_pitch = pitch
                     s2r_window_ticks = 0
-                    apply_pd(policies["s2r"])
-                    if crouch_ramp_s > 0.0:
+                    if s2r_mode == "cem_crouch":
                         s2r_crouch_phase = True
                         s2r_crouch_ticks = 0
                         s2r_start_q = np.asarray(data.qpos[qi], dtype=np.float32)
-                        switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "WALK->CROUCH_FOR_ROLL"})
-                    else:
-                        s2r_crouch_phase = False
+                        cem_phase = 0.0
+                        cem_rolling_ph = 0.0
+                        cem_ticks = 0
                         history = cold_history()
-                        history[:, 24:36] = effective_action(policies["s2r"], last_target)
+                        history[:, 6:9] = np.array([0.55, 0.0, 0.0], dtype=np.float32)
+                        apply_pd(policies["roll"])
                         switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "WALK->STAND_TO_ROLL"})
+                    else:
+                        apply_pd(policies["s2r"])
+                        if crouch_ramp_s > 0.0:
+                            s2r_crouch_phase = True
+                            s2r_crouch_ticks = 0
+                            s2r_start_q = np.asarray(data.qpos[qi], dtype=np.float32)
+                            switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "WALK->CROUCH_FOR_ROLL"})
+                        else:
+                            s2r_crouch_phase = False
+                            history = cold_history()
+                            history[:, 24:36] = effective_action(policies["s2r"], last_target)
+                            switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "WALK->STAND_TO_ROLL"})
             elif mode in ("ROLL", "BRAKE_FOR_STAND"):
                 cmd_vx_det = 0.55 if mode == "ROLL" else 0.38
                 det = estimator.update(history, policies["roll"].scale, mode="roll", cmd_vx=cmd_vx_det)
@@ -249,43 +275,77 @@ def run_stage4_trial(task_args: dict) -> dict:
             raw = _step_policy(pol, history, applied_cmd, R, gyro, data.qpos[qi], last_target)
             target = pol.target(raw)
         elif mode == "STAND_TO_ROLL":
-            pol = policies["s2r"]
-            if s2r_crouch_phase:
-                s2r_crouch_ticks += 1
-                ramp_ticks = max(1, int(round(crouch_ramp_s / CONTROL_DT_S)))
-                settle_ticks = max(0, int(round(crouch_settle_s / CONTROL_DT_S)))
-                u = min(1.0, s2r_crouch_ticks / ramp_ticks)
-                target = (1.0 - u) * s2r_start_q + u * compact_q
-                if s2r_crouch_ticks >= ramp_ticks + settle_ticks:
-                    s2r_crouch_phase = False
-                    s2r_ticks = 0
-                    rolled = 0.0
-                    prev_pitch = pitch
-                    s2r_window_ticks = 0
-                    history = cold_history()
-                    history[:, 24:36] = effective_action(pol, target)
-                    switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "CROUCH->STAND_TO_ROLL"})
+            if s2r_mode == "cem_crouch":
+                pol = policies["roll"]
+                if s2r_crouch_phase:
+                    s2r_crouch_ticks += 1
+                    u = min(1.0, s2r_crouch_ticks / 18.0)
+                    target = (1.0 - u) * s2r_start_q + u * compact_q
+                    if s2r_crouch_ticks >= 22:
+                        s2r_crouch_phase = False
+                        cem_phase = 0.0
+                        cem_rolling_ph = 0.0
+                        cem_ticks = 0
+                else:
+                    cem_ticks += 1
+                    cem_phase = float(cem_bridge.advance_oscillator(np, cem_rolling_ph, cem_phase, CONTROL_DT_S, cem_ctrl, rate_scale=1.0))
+                    planar = cem_bridge.planar_cem_target(cem_phase, cem_ctrl, apply_foot_gap_projection=True)
+                    cmd_full = data.ctrl.copy()
+                    cmd_full[planar_ai] = cem_bridge.map_planar_to_curl_3d_targets(planar)
+                    cmd_full[abd_ai] = np.deg2rad([-10.0, -10.0, 10.0, 10.0])
+                    target = cmd_full[ai].astype(np.float32)
+                history[0, 0:3] = gyro
+                history[0, 3:6] = R.T @ np.array([0.0, 0.0, -1.0], dtype=np.float32)
+                history[0, 6:9] = np.array([0.55, 0.0, 0.0], dtype=np.float32)
+                history[0, 9:12] = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+                history[0, 12:24] = data.qpos[qi] - pol.center
+                history[0, 24:36] = effective_action(pol, last_target)
+                if (not s2r_crouch_phase) and ((cem_ticks >= 50 and float(gyro[1]) >= 5.0 and abs(float(R[2, 1])) <= 0.28) or (cem_ticks >= 160 and float(gyro[1]) >= 3.5)):
+                    mode = "ROLL"
+                    handoff = None
+                    startup_history = None
+                    fsm.complete_stand_to_roll()
+                    estimator.reset()
+                    apply_pd(policies["roll"])
+                    switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "STAND_TO_ROLL->ROLL"})
             else:
-                rolled += wrap(pitch - prev_pitch)
-                prev_pitch = pitch
-                s2r_ticks += 1
-                raw = _step_policy(pol, history, np.zeros(3, dtype=np.float32), R, gyro, data.qpos[qi], last_target)
-                target = pol.target(raw)
-                if s2r_ticks >= 35 and abs(rolled) >= 0.9 * math.pi and float(gyro[1]) >= 3.5 and abs(float(R[2, 1])) <= math.sin(math.radians(18.0)):
-                    cand_cmd = np.array([0.55, 0.0, 0.0], dtype=np.float32)
-                    cand = remap(history, pol, policies["roll"], last_target, cand_cmd)
-                    if cand is not None:
-                        cand[0, 0:3] = gyro
-                        cand[0, 3:6] = R.T @ np.array([0.0, 0.0, -1.0], dtype=np.float32)
-                        cand[0, 12:24] = data.qpos[qi] - policies["roll"].center
-                        startup_history = None
-                        history = cand
-                        mode = "ROLL"
-                        handoff = None
-                        fsm.complete_stand_to_roll()
-                        estimator.reset()
-                        apply_pd(policies["roll"])
-                        switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "STAND_TO_ROLL->ROLL"})
+                pol = policies["s2r"]
+                if s2r_crouch_phase:
+                    s2r_crouch_ticks += 1
+                    ramp_ticks = max(1, int(round(crouch_ramp_s / CONTROL_DT_S)))
+                    settle_ticks = max(0, int(round(crouch_settle_s / CONTROL_DT_S)))
+                    u = min(1.0, s2r_crouch_ticks / ramp_ticks)
+                    target = (1.0 - u) * s2r_start_q + u * compact_q
+                    if s2r_crouch_ticks >= ramp_ticks + settle_ticks:
+                        s2r_crouch_phase = False
+                        s2r_ticks = 0
+                        rolled = 0.0
+                        prev_pitch = pitch
+                        s2r_window_ticks = 0
+                        history = cold_history()
+                        history[:, 24:36] = effective_action(pol, target)
+                        switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "CROUCH->STAND_TO_ROLL"})
+                else:
+                    rolled += wrap(pitch - prev_pitch)
+                    prev_pitch = pitch
+                    s2r_ticks += 1
+                    raw = _step_policy(pol, history, np.zeros(3, dtype=np.float32), R, gyro, data.qpos[qi], last_target)
+                    target = pol.target(raw)
+                    if s2r_ticks >= 35 and abs(rolled) >= 0.9 * math.pi and float(gyro[1]) >= 3.5 and abs(float(R[2, 1])) <= math.sin(math.radians(18.0)):
+                        cand_cmd = np.array([0.55, 0.0, 0.0], dtype=np.float32)
+                        cand = remap(history, pol, policies["roll"], last_target, cand_cmd)
+                        if cand is not None:
+                            cand[0, 0:3] = gyro
+                            cand[0, 3:6] = R.T @ np.array([0.0, 0.0, -1.0], dtype=np.float32)
+                            cand[0, 12:24] = data.qpos[qi] - policies["roll"].center
+                            startup_history = None
+                            history = cand
+                            mode = "ROLL"
+                            handoff = None
+                            fsm.complete_stand_to_roll()
+                            estimator.reset()
+                            apply_pd(policies["roll"])
+                            switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "STAND_TO_ROLL->ROLL"})
         elif mode in ("ROLL", "BRAKE_FOR_STAND"):
             pol = policies["roll"]
             req_vx = 0.55 if mode == "ROLL" else 0.38
@@ -352,6 +412,7 @@ def run_stage4_trial(task_args: dict) -> dict:
 
         for _ in range(repeat):
             mujoco.mj_step(model, data)
+            cem_rolling_ph += phys_dt * float(data.qvel[4])
             tau = data.actuator_force[ai]
             torque_sq_int += float(np.sum(tau * tau)) * phys_dt
             if not np.isfinite(data.qpos).all() or not np.isfinite(data.qvel).all():
@@ -418,6 +479,8 @@ def main(argv=None):
     parser.add_argument("--handoff-bank", type=Path, required=True)
     parser.add_argument("--estimator-json", type=Path, default=None)
     parser.add_argument("--xml", type=Path, default=DEFAULT_ROLL_XML)
+    parser.add_argument("--s2r-mode", choices=("cem_crouch", "ppo"), default="cem_crouch")
+    parser.add_argument("--cem-controller", type=Path, default=Path("results/rollingquad_abd10_high_speed_zero_contact_refine_smoke/01_zero_contact_speed_refine/best_phase_controller.json"))
     parser.add_argument("--seeds", type=int, default=4)
     parser.add_argument("--max-seconds", type=float, default=30.0)
     parser.add_argument("--crouch-ramp-s", type=float, default=0.0)
@@ -437,6 +500,8 @@ def main(argv=None):
                     "max_seconds": args.max_seconds,
                     "crouch_ramp_s": args.crouch_ramp_s,
                     "crouch_settle_s": args.crouch_settle_s,
+                    "s2r_mode": args.s2r_mode,
+                    "cem_controller": str(args.cem_controller.resolve()),
                     "walk_policy": str(args.walk_policy.resolve()),
                     "s2r_policy": str(args.s2r_policy.resolve()),
                     "roll_policy": str(args.roll_policy.resolve()),
