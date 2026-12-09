@@ -370,7 +370,7 @@ def run_stage4_trial(task_args: dict) -> dict:
             if r2s_armed and not r2s_active:
                 r2s_wait_s += CONTROL_DT_S
                 r2s_stall_s = r2s_stall_s + CONTROL_DT_S if abs(float(gyro[1])) < 0.8 else 0.0
-                in_pitch_window = abs(wrap(pitch - math.pi / 2.0)) <= math.radians(10.0) and float(gyro[1]) >= 0.8
+                in_pitch_window = abs(wrap(pitch - math.pi / 2.0)) <= math.radians(6.0) and float(gyro[1]) >= 2.5
                 upright_fallback = r2s_wait_s >= 0.80 and abs(pitch) <= math.radians(105.0) and abs(float(gyro[1])) < 2.0
                 if in_pitch_window or upright_fallback or r2s_stall_s >= 0.40 or r2s_wait_s >= 1.50:
                     r2s_active = True
