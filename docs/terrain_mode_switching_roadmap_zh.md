@@ -92,7 +92,9 @@
 
 **阶段目标**：让行走能在目标起伏地面稳健通过，同时让滚动在**刚踩上起伏地面的 1–2 秒内不会瞬间翻车**，给上层识别和减速切换留出安全缓冲时间。
 
-- `[/]` **行走崎岖地形适应**：已在 `dillo_mjx/walking_deploy_v2.py` 接入 `--terrain-max-height`（`de5483d`），并在 `dillo` GPU 0–1 从 `deploy_walk_v4_mixed_h100_v2/params_best.bin` 启动 `--terrain-max-height 0.035` 续训（`results/stage2_walk_rough35_v1`，`PID 2792442`）。已完成 `step=0` eval XLA 编译并正在 `100%` GPU 利用率运行（因 `walking_deploy_v2.py` 使用原 STL 碰撞体叠加高度场，首个 `10M` epoch 编译/运行耗时较长，暂保留后台续跑）；同时零微调平地 Walk V4 在 Stage 1 已实测达到 `30–40 mm` `100%` 存活（`0.517 / 0.492 m/s`）。
+- `[x]` **行走崎岖地形适应（`foot-spheres` 提速与陡坡突破）**：原 raw-STL + 高度场 Run（`results/stage2_walk_rough35_v1`，PID `2792442`）在 `step=0` 后停滞 2 小时无进展，已终止并改用 `dillo_mjx/walking_deploy_v2.py` 暴露的 `--collision-model foot-spheres`（`a8d6c28`）续训 **60M 步仅用 31.5 分钟**（`results/stage2_walk_rough35_fs_v1`，`57,263 training/sps`，提速 **>50×**）。在完整凸包 CPU MuJoCo 上实测对比（`results/stage2_walk_rough35_fs_eval_48m` vs `stage1_terrain_boundary_v2`）：
+  - `policy_48m.json` 在 `0–40 mm` rough 上速度零衰减（`0.398–0.408 m/s`、`100%` 存活），并在 `6°/10°` 陡坡上实现 **`0.346 / 0.239 m/s`**（比平地 Walk V4 的 `0.144 / 0.079 m/s` **快 2.4×–3.0×**，能耗由 `12.43 / 16.18` 降至 `9.40 / 12.99 τ²/m`），`joint_diff_std ROC-AUC = 1.000`；
+  - 但在平地↔`35 mm` 颠簸复合赛道（Stage 3A / Stage 4）上，平地 Walk V4（`policy_best.json`）+ Stage 3B `v1` 均速更快（`30 mm` `0.517` vs `0.407 m/s`）、能耗更低（`6.45` vs `7.26 τ²/m`），且 `walk_rough30_to_flat` 切回检出率 `100%`（即使用 `policy_48m` 重训的 Stage 3B `v2` 离线验证达 `AUC = 0.9442`，其在 11 s 条带上仍为 `0%`），故 Stage 4 继续以平地 Walk V4 + Stage 3B `v1` 为主线，同时保留 `policy_48m.json` 作为陡坡专项候选。
 - `[ ]` **滚动“遭遇起伏时的抗失稳”验证与微调**：
   - `[?]` 先零微调直接测 Stage 0 `Rolling DR-PPO` 在「平地高速冲入起伏区」时能撑几秒才触发轴倾覆或侧移失败。
   - 若撑不足以完成 `0.75 → 0.40 m/s` 减速，则在领域随机化中加入轻微高度扰动/小凸起并继续 DR-PPO 微调，换取 1.5–2 秒安全刹车窗口。
@@ -129,10 +131,13 @@
 **阶段目标**：把感知器与四个底层策略连成真正自主的闭环系统，并在「平地 ↔ 起伏地」复合赛道上对比验证自主切换的收益。
 
 - `[x]` **实现安全切换状态机**：已在 [terrain_detector_3d.py](file:///c:/Users/12481/Desktop/OH-WorkSpace/DILLO_curlrobot/DILLO/dillo_mjx/terrain_detector_3d.py) 实现 `ModeSwitchStateMachine`（含 `2.5 s` 最短驻留时间、连续确认计数、减速联锁与 `ROLL_TO_STAND` 俯仰角热切换窗口 `±6°`）。
-- `[x]` **复合地形赛道消融对比评测（`results/stage4_autonomous_switching_v1`）**：在两条 `14.5 m` 复合地形赛道（`roll_first` 含 `38 mm` 颠簸带、`walk_first` 含两段 `35 mm` 颠簸带；4 种子 × 2 赛道 × 3 策略 = 24 回合 CPU 闭环）实测结果：
-  - **`roll_first` 赛道**：`walk_only` 完赛 `100%`（`14.51 m`、`0.563 m/s`、`6.30 τ²/m`）；`roll_only` 完赛 `50%`（`9.76 m`）；**`auto_switch` 完赛/存活 `50%`**（均值 `10.99 m`、`0.404 m/s`、`4.28 τ²/m`；成功完赛的 `400/403` 号种子全程 `14.51 m`，能耗仅 **`4.54 / 4.25 τ²/m`**，较全程行走 **节省 `28%–32%`**）。
-  - **`walk_first` 赛道**：`walk_only` 完赛 `100%`（`14.51 m`、`6.30 τ²/m`）；**`roll_only` 完赛 `0%`**（首坎前 `7.51 m` 卡滞）；**`auto_switch` 完赛/存活 `50%`**（均值 `12.15 m`、`0.459 m/s`、`5.31 τ²/m`；`400/402` 号种子完成 **8 次双向自主切换** 并以 **`5.65 / 5.21 τ²/m`** 完赛）。
-  - **定量瓶颈暴露**：`8/8 (100%)` 种子均准确完成 `WALK→STAND_TO_ROLL→ROLL`（借助 `cem_crouch`）及 `ROLL→BRAKE` 检测；失败集中于 **`r2s_failed`（4 次中 3 次）**——平地训练的 `roll_to_stand_convex_v1/brake_full` 直接在 `35–38 mm` 颠簸面上展开时偶发站起倾覆。下一步最高优先级即按预案 H3 **在微起伏高度场上微调 `Roll→Stand`（与 `Walk` 凸包训练迁移）**。
+- `[x]` **复合地形赛道消融对比评测 — Stage 4 `v2` 闭环突破（`results/stage4_autonomous_switching_v2` & `v2_8seeds`）**：
+  - **`r2s_failed` 根因定位与排除**：对 `v1`（`50%` 完赛、`3/8 r2s_failed` + `1/8 lateral`）的逐帧轨迹诊断确认，原 `upright_fallback` / `wait` 超时在机器**滞停于颠簸并向后倾仰（`pitch = +70°..+112°`、`wy ≈ -0.8..+0.4 rad/s`）**时强行踢腿，导致车体向后反扣呈“乌龟翻”状态（`tilt = 150°–179°`）直至超时；此外同步验证了凸包 `Roll→Stand` 直接叠加高度场训练（`roll_to_stand_rough_v1/v2b`）在 MJX 超过 27 min 未完成单轮 epoch，以及无地面穿透抬升的平地高扰动微调（`roll_to_stand_perturbed_convex_v1`，20.8 min，`75.0%` eval 未过 80% 门槛，Stage 4 跌至 `0%/25%`）。
+  - **物理安全起立门控 + CEM 自扶正（`f78acfb`）**：在 `benchmark_stage4_autonomous_switching.py` 中接入（1）仅当进入动量窗（`|pitch - 90°| ≤ 8°` 且 `wy ≥ 2.8 rad/s`）或接近直立（`|pitch| ≤ 45°` 且 `|wy| ≤ 3.0`）时触发 `Roll→Stand`；（2）以 `0.55 m/s` 维持滚动过坎，若滞停或展腿 `1.2 s` 后发生 `tilt > 95°` 仰翻则触发 **`SELF_RIGHT_RETRY`**（调用高速 CEM 滚翻自扶正，最多 2 次）；（3）行走态增加中线归位纠偏（`desired_hdg = clip(-0.25*y, -0.45, 0.45)`）。
+  - **4 种子对标消融（`results/stage4_autonomous_switching_v2`，24 回合）**：`r2s_failed` 与 `lateral` 均降至 **`0/8`**；`auto_switch` 双赛道达到 **`100%` 存活率（8/8）与 `75%` 完赛率**（`roll_first` 均耗 **`4.67` vs `6.25 τ²/m`** 降耗 **`25.3%`**；`walk_first` `5.90` vs `6.30 τ²/m`），其中 `roll_first 401` 触发 1 次自扶正重试后成功起立。
+  - **8 种子扩展泛化压力测试（`results/stage4_autonomous_switching_v2_8seeds`，48 回合，含未见地形种子 `404–407`）**：
+    - **`auto_switch` 16 回合总计**：**`0 / 16` 次 `r2s_failed`**，**`93.8%` 存活率**（`roll_first 88%`、`walk_first 100%`，仅 `roll_first 406` 发生 1 次 `roll_tip`），**`75%` 完赛率**（双赛道均为 `6/8`，`walk_first` 下 `roll_only` 为 `0%`）；
+    - **`roll_first` 能耗优势**：全样本均值 **`4.90` vs `6.25 τ²/m`**（降耗 **`21.6%`**），6 个完赛种子均值 **`4.20 τ²/m`**（降耗 **`32.8%`**）；`walk_first seed=404` 在触发 1 次 `SELF_RIGHT_RETRY` 后完成 16 次切换并以 `5.26 τ²/m` 跑完全程 `14.51 m`。
 
 **Stage 4 验收门槛**：在复合地形上自主切换系统完成率 **显著高于** 全程滚动（后者在起伏区应大量失败），且整体通行速度/能耗明显优于全程行走，无无意义乒乓震荡切换。
 
@@ -173,10 +178,12 @@
 | 2026-12-09 | Stage 0 | `[x]` | `results/rolling_convex_v6_dr_ppo` | `student_rtneural.json`（32.11M 步完成），`abduction_action_scale=0.07` | 已完成；CPU 平地 100% 存活、0.507 m/s |
 | 2026-12-09 | Stage 0 | `[x]` | `results/roll_to_stand_convex_v1` | `brake_full` (`guided_hold_robust`, `deploy_dr`) 21.23M 步 | **100.0% 成功 / 0.0% 失败**；已导出 `policy_rtneural.json` |
 | 2026-12-09 | Stage 1 | `[x]` | `results/stage1_terrain_boundary_v1` & `v2` | CPU 112 回合双模态扫频（含新版 Walk V4 `v2`） | 新版 Walk 全地形 `100%` 存活；Walk `gravity_jitter` AUC=1.000；明确 `0–10mm` 滚、`≥30mm`/`≥3°` 走 |
-| 2026-12-09 | Stage 2 | `[/]` | `results/stage2_walk_rough35_v1` | `dillo` GPU 0–1 (PID `2792442`)，`--terrain-max-height 0.035` `80M` | 已完成 `step=0` eval 编译并以 `100%` GPU 利用率运行中（STL+hfield 编译/训练较慢，仍在首轮训练阶段） |
+| 2026-12-09 | Stage 2 | `[~]` | `results/stage2_walk_rough35_v1` | 原 raw-STL + 高度场（PID `2792442`） | `step=0` 后停滞 2h，已终止并由 `foot-spheres` 方案替代 |
+| 2026-12-09 | Stage 2 | `[x]` | `results/stage2_walk_rough35_fs_v1` (`policy_48m.json`) | `--collision-model foot-spheres` + `35 mm` 60M 步 | **31.5 min 完成（50× 提速）**；`0–40 mm` 均速恒定 `0.40 m/s`，`6°/10°` 陡坡快 **2.4×/3.0×** |
+| 2026-12-09 | Stage 2 | `[~]` | `results/roll_to_stand_rough_v1/v2b` & `perturbed_convex_v1` | 凸包×高度场 / ±0.45 rad 无抬升扰动微调 | 凸包×高度场单轮 >27 min 卡滞；无抬升扰动 eval `75.0%` 未达标并降低 Stage 4 表现，已弃用 |
 | 2026-12-09 | Stage 3A | `[x]` | `results/stage3a_detector_v3` | 在线启发式检测器 + 状态机（20 回合多区过渡 CPU 评测） | 滚动平地 0% 误报、遇 30mm/6° 100% 检出；行走粗糙平斑易误判，推动 Stage 3B |
-| 2026-12-09 | Stage 3B | `[x]` | `results/stage3b_terrain_estimator/terrain_estimator.json` & `detector_eval_v2` | 240 回合 / 48k 样本训练 `723→128→64→2` MLP + 20 回合闭环复测 | **验证 AUC 0.9410**（Walk `0.9702` / Roll `0.9108`，RMSE `8.17 mm`）；闭环 **0% 误报 / 100% 检出**（0.65–0.96 s） |
-| 2026-12-09 | Stage 4 | `[x]` | `results/stage4_autonomous_switching_v1` | 24 回合复合赛道（4 种子 × `roll_first/walk_first` × 3 策略） | 自主切换 **50% 完赛率**（完赛种子降耗 10%–32%、8 次双向切换），`roll_only` 在 `walk_first` 0% 完赛；定位 `r2s_failed` 为平地 `Roll→Stand` 未适配颠簸面展开 |
+| 2026-12-09 | Stage 3B | `[x]` | `results/stage3b_terrain_estimator/terrain_estimator.json` & `detector_eval_v2` | 240 回合 / 48k 样本训练 `723→128→64→2` MLP + 20 回合闭环复测（含 `v2` on `policy_48m`） | 主线（Walk V4）**AUC 0.9410**、闭环 **0% 误报 / 100% 检出（0.65–0.96 s）**；`policy_48m` 版 `v2` 离线 AUC 0.9442 但 11 s 条带 Walk 回平检出 0% |
+| 2026-12-09 | Stage 4 | `[x]` | `results/stage4_autonomous_switching_v2` & `v2_8seeds` | 物理安全 `Roll→Stand` 门控 + CEM 自扶正 + 行走中线纠偏（24 + 48 回合） | **`r2s_failed` 16/16 清零**；8 种子扩展测试 **`93.8%` 存活 / `75%` 完赛**，`roll_first` 完赛降耗 **32.8%** |
 
 ### 5.2 路线变更日志（Changelog）
 
@@ -187,3 +194,4 @@
 | `v0.3` (2026-12-09) | Stage 3 滚动态检测设想仅依赖高频抖动类指标（如 `gyro_hf_rms`） | 滚动态改为**「轻颠簸 `gravity_jitter` + 遇坎/上坡掉速残差」双信号联合判定** | Stage 1 实测滚动在 `30–40 mm` 及 `≥3°` 坡度卡滞后 `gyro_hf_rms` 不升反降（`0.144 → 0.053`），仅看抖动会把大坎漏检为“平稳”，必须加上速度/角速度掉速判据 |
 | `v0.4` (2026-12-09) | `Stand→Roll v2` 使用 `h200` `3M–6M` 步 + `symmetry_reward=0.05`；`Walk V4` 从 `111M` 时拟考虑重训 | `Stand→Roll v3` 改回 `preset=4090`、`lr=5e-6`、`symmetry=0.0`、每段 `1M–1.5M` 步；`Walk V4` 保留后期突破并从 `155.98M` 续训 | `v2` 在长步数下靠不完成一圈拖满 500 步刷对称/生存奖励导致保险掉至 `18.8%`；`Walk V4` 在 `133.7M+` 自行突破停滞（`+0.404 / +0.680 m/s`），续训远优于冷启重训 |
 | `v0.5` (2026-12-09) | 原计划用单一纯 RL `Stand→Roll full_stand` 策略直接完成 `Walk→Roll` 切换，且仅凭 Stage 3A 启发式阈值切换 | ① `remap()` 兼容小幅外展角度空间（`f6c6b95`），Stage 4 启用 **`cem_crouch`（`0.36 s` 收拢 + CEM 对称振荡器）** 达成 `5.66 rad/s` 热交接；② Stage 3B 学习型 MLP 替代行走态单阈值启发式；③ Stage 4 收紧 `Roll→Stand` 热切窗为 `pitch ±6°`、`wy ≥ 2.5 rad/s` | `v3/v4/v5` 纯 RL 在 `crouch→full_stand` 出现 KL 爆炸或零捕获停滞，且热切时带 `0.60 m/s` 行走初速无法直接滚起；Stage 3B MLP 将行走平斑误报从 `75%` 降至 **`0%`**；Stage 4 实测揭示下一步瓶颈在 **颠簸面 `Roll→Stand` 微调（H3）** 与 **Walk 切换至凸包 XML 训练** |
+| `v0.6` (2026-12-09) | ① Rough Walk 直接在 raw-STL 叠加高度场续训；② 认为 `r2s_failed` 只能靠在高度场/大幅初始倾角扰动上重训 `Roll→Stand` 解决 | ① Walk 暴露 `--collision-model foot-spheres`（`a8d6c28`），31.5 min 完成 60M 步并零样本迁移凸包 CPU（`policy_48m.json`）；② 保留平地 Walk V4 + Stage 3B `v1` 用于复合平/颠簸切换；③ Stage 4 改为 **物理安全 `Roll→Stand` 触发门控（动量窗 `±8° & wy≥2.8` 或直立 `±45°`）+ 滞停/反扣 CEM 自扶正 + 行走中线纠偏（`f78acfb`）** | raw-STL 2h 零进展，`foot-spheres` 提速 **>50×** 且 `policy_48m` 陡坡提速 **2.4×–3.0×**；凸包×高度场 `Roll→Stand` 单轮 >27 min 卡滞且无抬升扰动微调在 `±0.45 rad` 出现碰撞穿模降至 `75%`；日志定位 `r2s_failed` 真因是“滞停后仰 `+70°..+112°` 强行踢腿致反扣”，门控+自扶正将 `r2s_failed` 从 `3/8` 降至 **`0/16`**，8 种子存活率升至 **`93.8%` / 完赛 `75%`** |
