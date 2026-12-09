@@ -18,6 +18,9 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--startup-seconds", type=float, default=2.0)
     parser.add_argument("--controller", type=Path)
+    from dillo_mjx.config_3d import GEOMETRY_NAMES_3D, PHYSICS_PROFILE_NAMES_3D
+    parser.add_argument("--geometry", choices=GEOMETRY_NAMES_3D, default="rollingquad_2_abd10")
+    parser.add_argument("--physics-profile", choices=PHYSICS_PROFILE_NAMES_3D, default="cg20")
     args = parser.parse_args()
     if args.episodes < 5 or not 0 < args.startup_seconds < 10:
         parser.error("episodes >=5 and startup-seconds between 0 and 10 required")
@@ -40,7 +43,11 @@ def main():
     from dillo_mjx.stand_to_roll_training import action_center_and_scale
     from dillo_mjx.reset_grounding import make_floor_clearance
 
-    task = StandToRollConfig(reset_velocity_noise_rad_s=0.0)
+    task = StandToRollConfig(
+        geometry=args.geometry,
+        physics_profile=args.physics_profile,
+        reset_velocity_noise_rad_s=0.0,
+    )
     model = mujoco.MjModel.from_xml_path(str(model_path_3d(task.geometry)))
     apply_physics_options_3d(model, physics_profile_3d(task.physics_profile,
                             Rolling3DConfig(geometry=task.geometry)))
