@@ -1,0 +1,89 @@
+"""Unit tests for Stage 3A proprioceptive terrain detector and mode-switch FSM."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from dillo_mjx.terrain_detector_3d import (
+    ModeSwitchStateMachine,
+    ProprioceptiveTerrainDetector,
+    TerrainDetectorConfig,
+)
+
+
+def _make_history(
+    *,
+    gyro_noise: float = 0.0,
+    grav_y_amp: float = 0.0,
+    grav_xy_amp: float = 0.0,
+    roll_rate: float = 4.2,
+    seed: int = 0,
+) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    hist = np.zeros((20, 36), dtype=np.float32)
+    t = np.arange(20, dtype=np.float32)
+    hist[:, 1] = -roll_rate
+    if gyro_noise > 0.0:
+        hist[:, 0:3] += rng.normal(0.0, gyro_noise, size=(20, 3)).astype(np.float32)
+    hist[:, 3] = grav_xy_amp * np.sin(0.8 * t)
+    hist[:, 4] = grav_y_amp * np.sin(0.9 * t)
+    hist[:, 5] = -1.0
+    hist[:, 11] = 1.0
+    return hist
+
+
+def test_walk_detector_separates_flat_and_rough():
+    det = ProprioceptiveTerrainDetector(TerrainDetectorConfig(rough_confirm_steps=4, flat_confirm_steps=5))
+    scale = np.full(12, 0.5, dtype=np.float32)
+
+    flat_hist = _make_history(gyro_noise=0.05, grav_xy_amp=0.002, roll_rate=0.1)
+    for _ in range(8):
+        out = det.update(flat_hist, scale, mode="walk", cmd_vx=0.40)
+    assert out["flat_confirmed"]
+    assert not out["rough_confirmed"]
+
+    rough_hist = _make_history(gyro_noise=0.35, grav_xy_amp=0.025, roll_rate=0.1)
+    for _ in range(15):
+        out = det.update(rough_hist, scale, mode="walk", cmd_vx=0.40)
+    assert out["rough_confirmed"]
+    assert out["trigger_source"] == "walk_rough"
+
+
+def test_roll_dual_signal_detects_bump_and_zero_motion_stall():
+    scale = np.full(12, 0.8, dtype=np.float32)
+
+    # 1. Lateral bump trigger while still rolling
+    det_bump = ProprioceptiveTerrainDetector(TerrainDetectorConfig(rough_confirm_steps=4, flat_confirm_steps=5))
+    bump_hist = _make_history(grav_y_amp=0.030, roll_rate=4.0)
+    for _ in range(12):
+        out = det_bump.update(bump_hist, scale, mode="roll", cmd_vx=0.55)
+    assert out["rough_confirmed"]
+    assert out["trigger_source"] == "roll_bump"
+
+    # 2. Stall trigger even when gyro_hf drops to 0 (blocked by 30-40mm bump / slope)
+    det_stall = ProprioceptiveTerrainDetector(TerrainDetectorConfig(rough_confirm_steps=4, flat_confirm_steps=5))
+    stall_hist = _make_history(gyro_noise=0.0, grav_y_amp=0.001, roll_rate=0.3)
+    for _ in range(12):
+        out = det_stall.update(stall_hist, scale, mode="roll", cmd_vx=0.55)
+    assert out["rough_confirmed"]
+    assert out["trigger_source"] == "roll_stall"
+
+
+def test_mode_switch_fsm_dwell_and_brake_interlock():
+    fsm = ModeSwitchStateMachine(initial_state="ROLL", dwell_s=0.10, brake_timeout_s=0.10)
+    rough = {"rough_confirmed": True, "flat_confirmed": False, "stall_score": 0.2}
+
+    # Dwell lock blocks immediate switch at t=0.02..0.08
+    for _ in range(4):
+        out = fsm.step(rough, cmd_vx=0.55, dt_s=0.02, est_speed_m_s=0.55)
+        assert out["state"] == "ROLL"
+
+    # Dwell expired -> BRAKE_FOR_STAND
+    out = fsm.step(rough, cmd_vx=0.55, dt_s=0.02, est_speed_m_s=0.55)
+    assert out["state"] == "BRAKE_FOR_STAND"
+    assert abs(out["applied_vx"] - 0.38) < 1e-6
+
+    # Once decelerated below safe_stand_speed -> ROLL_TO_STAND
+    out = fsm.step(rough, cmd_vx=0.55, dt_s=0.02, est_speed_m_s=0.40)
+    assert out["state"] == "ROLL_TO_STAND"
+    assert out["applied_vx"] == 0.0
