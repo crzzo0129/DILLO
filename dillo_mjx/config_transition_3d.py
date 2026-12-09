@@ -16,6 +16,7 @@ TRANSITION_GEOMETRY_NAMES_3D = (
     "rollingquad_2", "rollingquad_2_primitive",
     "rollingquad_2_abd10_no_self_collision",
     "rollingquad_2_abd10_convex",
+    "rollingquad_2_primitive_abd10",
 )
 TRANSITION_PHYSICS_PROFILE_NAMES_3D = ("accurate", "newton4", "cg12", "cg12_dt2")
 TRANSITION_CURRICULUM_STAGE_NAMES_3D = (
@@ -380,8 +381,8 @@ def validate_transition_config_3d(config: Transition3DConfig) -> None:
     if not math.isfinite(config.terrain_max_height_m) or config.terrain_max_height_m < 0.0:
         raise ValueError("terrain_max_height_m must be finite and nonnegative")
     if (not math.isfinite(config.snapshot_speed_scale_min)
-            or not 0.0 < config.snapshot_speed_scale_min <= 1.0):
-        raise ValueError("snapshot_speed_scale_min must be finite and in (0, 1]")
+            or not 0.0 <= config.snapshot_speed_scale_min <= 1.0):
+        raise ValueError("snapshot_speed_scale_min must be finite and in [0, 1]")
     if (not math.isfinite(config.snapshot_tilt_jitter_rad)
             or config.snapshot_tilt_jitter_rad < 0.0):
         raise ValueError("snapshot_tilt_jitter_rad must be finite and nonnegative")

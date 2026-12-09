@@ -175,7 +175,7 @@ def build_task(args) -> Transition3DConfig:
         # is the deployment Option B path that reuses the existing handoff bank
         # and the "model unchanged" requirement; it is guarded only against the
         # unrelated plain rollingquad_2 walking mesh.
-        else ("rollingquad_2_primitive", "rollingquad_2_abd10_no_self_collision", "rollingquad_2_abd10_convex")
+        else ("rollingquad_2_primitive", "rollingquad_2_abd10_no_self_collision", "rollingquad_2_abd10_convex", "rollingquad_2_primitive_abd10")
     )
     if args.dynamic_roll_to_stand and args.geometry not in allowed_training_geometry and not args.eval_only:
         if args.handcrafted_reference_residual:

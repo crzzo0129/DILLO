@@ -146,8 +146,8 @@ def make_brax_transition_env_3d(
                 )
 
                 self._terrain_config = RoughTerrainConfig(
-                    half_size_m=6.0,
-                    grid_size=121,
+                    half_size_m=5.0,
+                    grid_size=81,
                     min_height_m=task.terrain_max_height_m,
                     max_height_m=task.terrain_max_height_m,
                     spawn_radius_m=1.2,
@@ -159,6 +159,18 @@ def make_brax_transition_env_3d(
                     self.model_path.read_text(encoding="utf-8"),
                     self._terrain_config,
                 )
+                if task.geometry in ("rollingquad_2_primitive", "rollingquad_2_primitive_abd10"):
+                    import xml.etree.ElementTree as ET
+                    root = ET.fromstring(terrain_xml)
+                    for geom in root.findall("./worldbody//geom"):
+                        if geom.get("name") == "floor":
+                            continue
+                        ct = int(geom.get("contype", "0"))
+                        ca = int(geom.get("conaffinity", "1"))
+                        if ct != 0 or ca != 0:
+                            geom.set("contype", "0")
+                            geom.set("conaffinity", "1")
+                    terrain_xml = ET.tostring(root, encoding="unicode")
                 fd, tmp_xml = tempfile.mkstemp(
                     prefix=".tmp_trans_terrain_",
                     suffix=".xml",
@@ -182,7 +194,7 @@ def make_brax_transition_env_3d(
                 self._terrain_data = None
                 self._surface_height_fn = None
                 self.mj_model = mujoco.MjModel.from_xml_path(str(self.model_path))
-            if task.geometry == "rollingquad_2_primitive":
+            if task.geometry in ("rollingquad_2_primitive", "rollingquad_2_primitive_abd10"):
                 active = (self.mj_model.geom_contype != 0) | (self.mj_model.geom_conaffinity != 0)
                 if np.any(active & (self.mj_model.geom_type == mujoco.mjtGeom.mjGEOM_MESH)):
                     raise ValueError("primitive training model contains mesh collision geometry")
@@ -660,7 +672,7 @@ def make_brax_transition_env_3d(
                     pos_key, spd_key, rot_key = jax.random.split(tilt_key, 3)
                     if task.terrain_max_height_m > 0.0:
                         xy0 = jax.random.uniform(
-                            pos_key, shape=(2,), minval=-3.5, maxval=3.5
+                            pos_key, shape=(2,), minval=-3.0, maxval=3.0
                         )
                         qpos = qpos.at[0:2].set(xy0)
                         qpos = qpos.at[2].add(self._ground_height(xy0) + 0.005)

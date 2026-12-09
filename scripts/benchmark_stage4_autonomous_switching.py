@@ -268,9 +268,10 @@ def run_stage4_trial(task_args: dict) -> dict:
         # Execute active controller
         if mode == "WALK":
             pol = policies["walk"]
-            # Gentle heading correction toward world +x
+            # Gentle centerline + heading correction toward world +x (y=0)
             heading = math.atan2(float(R[1, 0]), float(R[0, 0]))
-            yaw_cmd = float(np.clip(-0.4 * heading, -0.25, 0.25))
+            desired_hdg = float(np.clip(-0.25 * y, -0.45, 0.45))
+            yaw_cmd = float(np.clip(-0.50 * wrap(heading - desired_hdg), -0.30, 0.30))
             applied_cmd = np.array([0.45, 0.0, yaw_cmd], dtype=np.float32)
             raw = _step_policy(pol, history, applied_cmd, R, gyro, data.qpos[qi], last_target)
             target = pol.target(raw)
@@ -370,9 +371,9 @@ def run_stage4_trial(task_args: dict) -> dict:
             if r2s_armed and not r2s_active:
                 r2s_wait_s += CONTROL_DT_S
                 r2s_stall_s = r2s_stall_s + CONTROL_DT_S if abs(float(gyro[1])) < 0.8 else 0.0
-                in_pitch_window = abs(wrap(pitch - math.pi / 2.0)) <= math.radians(6.0) and float(gyro[1]) >= 2.5
-                upright_fallback = r2s_wait_s >= 0.80 and abs(pitch) <= math.radians(105.0) and abs(float(gyro[1])) < 2.0
-                if in_pitch_window or upright_fallback or r2s_stall_s >= 0.40 or r2s_wait_s >= 1.50:
+                in_pitch_window = abs(wrap(pitch - math.pi / 2.0)) <= math.radians(12.0) and float(gyro[1]) >= 2.0
+                upright_fallback = r2s_wait_s >= 0.75 and abs(pitch) <= math.radians(115.0) and abs(float(gyro[1])) < 2.0
+                if in_pitch_window or upright_fallback or r2s_stall_s >= 0.35 or r2s_wait_s >= 1.20:
                     r2s_active = True
                     history = cold_history()
                     history[0, 24:36] = effective_action(policies["r2s"], last_target)
@@ -380,7 +381,7 @@ def run_stage4_trial(task_args: dict) -> dict:
                     switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "ROLL_TO_STAND_TRIGGERED"})
             if not r2s_active:
                 pol = policies["roll"]
-                raw = _step_policy(pol, history, np.array([0.38, 0.0, 0.0], dtype=np.float32), R, gyro, data.qpos[qi], last_target)
+                raw = _step_policy(pol, history, np.array([0.50, 0.0, 0.0], dtype=np.float32), R, gyro, data.qpos[qi], last_target)
                 target = np.clip(pol.target(raw), last_target - 0.12, last_target + 0.12)
             else:
                 pol = policies["r2s"]
@@ -393,7 +394,7 @@ def run_stage4_trial(task_args: dict) -> dict:
                 tilt = math.acos(float(np.clip(R[2, 2], -1.0, 1.0)))
                 stable = tilt < 0.35 and float(np.max(np.abs(data.qvel[vi]))) <= 0.80 and float(np.max(np.abs(gyro))) <= 0.80
                 r2s_stable_s = r2s_stable_s + CONTROL_DT_S if stable else 0.0
-                if (r2s_stable_s >= 0.25 and tilt < 0.40) or (r2s_active_s >= 2.2 and tilt < 0.70):
+                if (r2s_stable_s >= 0.25 and tilt < 0.40) or (r2s_active_s >= 3.2 and tilt < 0.70):
                     mode = "WALK"
                     history = cold_history()
                     history[:, 24:36] = effective_action(policies["walk"], last_target)
@@ -401,7 +402,7 @@ def run_stage4_trial(task_args: dict) -> dict:
                     estimator.reset()
                     apply_pd(policies["walk"])
                     switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "ROLL_TO_STAND->WALK"})
-                elif r2s_active_s >= 2.5:
+                elif r2s_active_s >= 3.8:
                     failed = True
                     fail_reason = "r2s_failed"
                     break
