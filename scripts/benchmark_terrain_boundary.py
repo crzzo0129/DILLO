@@ -18,7 +18,7 @@ import mujoco
 import numpy as np
 
 from dillo_mjx.config_3d import Rolling3DConfig, physics_profile_3d
-from dillo_mjx.deploy_terrain import RoughTerrainConfig, inject_heightfield, limit_collision_hulls
+from dillo_mjx.deploy_terrain import RoughTerrainConfig, inject_heightfield, limit_collision_hulls, surface_height
 from dillo_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D
 from dillo_mjx.environment_3d import apply_physics_options_3d, disable_rollingquad_self_collision_3d
 from scripts.simulate_rolling_policy_sequence import Policy, cold_history, torso_gyro
@@ -93,7 +93,7 @@ def build_heightfield_samples(
     if terrain_type == "slope":
         if abs(level) < 1e-9:
             return np.zeros(config.grid_size * config.grid_size, dtype=np.float32), 0.05
-        tan_theta = math.tan(math.radians(float(level)))
+        tan_theta = math.tan(math.radians(abs(float(level))))
         x0 = 1.0
         trans = 0.50
         # Smoothstep ramp from x0 to x0 + trans, then linear slope beyond x0 + trans/2.
@@ -101,11 +101,17 @@ def build_heightfield_samples(
         # Integral of smoothstep gives C1 height profile matching constant slope at x >= x0 + trans.
         ramp_h = trans * (s**3 - 0.5 * s**4)
         linear_h = 0.5 * trans + np.maximum(xx - (x0 + trans), 0.0)
-        z_m = tan_theta * np.where(xx <= x0, 0.0, np.where(xx < x0 + trans, ramp_h, linear_h))
-        # Fade gently only near the far boundary edge.
-        edge = np.clip((config.half_size_m - np.maximum(np.abs(xx), np.abs(yy))) / config.edge_margin_m, 0.0, 1.0)
-        z_m = z_m * (edge * edge * (3.0 - 2.0 * edge))
-        max_z = max(float(np.max(z_m)), 0.05)
+        raw_h = tan_theta * np.where(xx <= x0, 0.0, np.where(xx < x0 + trans, ramp_h, linear_h))
+        if float(level) >= 0.0:
+            edge = np.clip((config.half_size_m - np.maximum(np.abs(xx), np.abs(yy))) / config.edge_margin_m, 0.0, 1.0)
+            z_m = raw_h * (edge * edge * (3.0 - 2.0 * edge))
+            max_z = max(float(np.max(z_m)), 0.05)
+        else:
+            # Downhill slope: start on an elevated plateau for xx <= x0 and descend smoothly along +x.
+            max_drop = max(float(np.max(raw_h)), 0.05)
+            edge = np.clip((config.half_size_m - np.maximum(np.abs(xx), np.abs(yy))) / config.edge_margin_m, 0.0, 1.0)
+            z_m = np.maximum(max_drop - raw_h, 0.0) * (edge * edge * (3.0 - 2.0 * edge))
+            max_z = max(float(np.max(z_m)), 0.05)
         return np.clip(z_m / max_z, 0.0, 1.0).astype(np.float32).reshape(-1), max_z
 
     raise ValueError(f"Unknown terrain_type: {terrain_type!r}")
@@ -126,7 +132,7 @@ def build_terrain_model(
     resolved_xml = resolve_mesh_paths(base_xml, xml_path.parent)
     if max_hull_vertices > 0 and mode == "walk":
         resolved_xml = limit_collision_hulls(resolved_xml, max_hull_vertices)
-    cfg = RoughTerrainConfig(max_height_m=max(float(level), 0.015), seed=seed)
+    cfg = RoughTerrainConfig(max_height_m=max(abs(float(level)), 0.015), seed=seed)
     samples, max_z = build_heightfield_samples(
         terrain_type=terrain_type,
         level=level,
@@ -260,6 +266,8 @@ def run_single_trial(task_args: dict) -> dict:
     model.actuator_biasprm[ai, 1] = -policy.kps
     model.actuator_biasprm[ai, 2] = -policy.kds
 
+    cfg_spawn = RoughTerrainConfig(max_height_m=float(model.hfield_size[0, 2]), seed=seed)
+    spawn_h = float(surface_height(np, np.array([0.0, 0.0], dtype=np.float32), model.hfield_data, cfg_spawn))
     if mode == "walk":
         cmd = np.array([0.40, 0.0, 0.0], dtype=np.float32)
         mujoco.mj_resetDataKeyframe(model, data, model.key("stand").id)
@@ -267,7 +275,7 @@ def run_single_trial(task_args: dict) -> dict:
         data.qvel[:] = 0.0
         data.ctrl[ai] = policy.center
         mujoco.mj_forward(model, data)
-        data.qpos[2] += 0.0005 - robot_lowest_z(model, data)
+        data.qpos[2] += (spawn_h + 0.0005) - robot_lowest_z(model, data)
         mujoco.mj_forward(model, data)
         history = cold_history()
         last_action = np.zeros(12, dtype=np.float32)
@@ -287,8 +295,8 @@ def run_single_trial(task_args: dict) -> dict:
         data.qpos[1] = 0.0
         mujoco.mj_forward(model, data)
         low_z = robot_lowest_z(model, data)
-        if low_z < 0.0005:
-            data.qpos[2] += 0.0005 - low_z
+        if low_z < spawn_h + 0.0005:
+            data.qpos[2] += (spawn_h + 0.0005) - low_z
             mujoco.mj_forward(model, data)
         history[:, 6:9] = cmd
         history[:, 9:12] = np.array([0.0, 0.0, 1.0], dtype=np.float32)

@@ -37,6 +37,7 @@ def main(argv=None):
         features = np.asarray(archive["features"], dtype=np.float32)
         labels = np.asarray(archive["labels"], dtype=np.int32)
         rough_mm = np.asarray(archive["rough_mm"], dtype=np.float32)
+        slope_deg = np.asarray(archive["slope_deg"], dtype=np.float32)
         mode_id = np.asarray(archive["mode_id"], dtype=np.int32)
         episode_id = np.asarray(archive["episode_id"], dtype=np.int32)
 
@@ -58,6 +59,8 @@ def main(argv=None):
     y_val = labels[val_mask]
     r_train = rough_mm[train_mask] / 30.0
     r_val = rough_mm[val_mask] / 30.0
+    s_train = slope_deg[train_mask] / 10.0
+    s_val = slope_deg[val_mask] / 10.0
     m_val = mode_id[val_mask]
 
     class EstimatorMLP(nn.Module):
@@ -65,7 +68,7 @@ def main(argv=None):
         def __call__(self, x):
             h = nn.elu(nn.Dense(128, name="hidden_0")(x))
             h = nn.elu(nn.Dense(64, name="hidden_1")(h))
-            return nn.Dense(2, name="head")(h)
+            return nn.Dense(3, name="head")(h)
 
     model = EstimatorMLP()
     key = jax.random.PRNGKey(args.seed)
@@ -78,17 +81,19 @@ def main(argv=None):
     opt_state = tx.init(params)
 
     @jax.jit
-    def train_step(params, opt_state, xb, yb, rb):
+    def train_step(params, opt_state, xb, yb, rb, sb):
         def loss_fn(p):
             out = model.apply(p, xb)
             logits = out[:, 0]
             pred_r = out[:, 1]
+            pred_s = out[:, 2]
             valid = yb >= 0
             y_float = jp.where(valid, yb.astype(jp.float32), 0.0)
             bce = optax.sigmoid_binary_cross_entropy(logits, y_float)
             bce_loss = jp.sum(jp.where(valid, bce, 0.0)) / jp.maximum(jp.sum(valid), 1.0)
-            huber = jp.mean(optax.huber_loss(pred_r, rb, delta=0.5))
-            return bce_loss + 0.25 * huber
+            huber_r = jp.mean(optax.huber_loss(pred_r, rb, delta=0.5))
+            huber_s = jp.mean(optax.huber_loss(pred_s, sb, delta=0.5))
+            return bce_loss + 0.25 * huber_r + 0.25 * huber_s
 
         loss, grads = jax.value_and_grad(loss_fn)(params)
         updates, opt_state = tx.update(grads, opt_state, params)
@@ -115,6 +120,7 @@ def main(argv=None):
                 jp.asarray(x_train[idx]),
                 jp.asarray(y_train[idx]),
                 jp.asarray(r_train[idx]),
+                jp.asarray(s_train[idx]),
             )
             losses.append(float(loss))
 
@@ -129,6 +135,7 @@ def main(argv=None):
         flat_fpr = float(np.mean(val_prob[val_valid & (y_val == 0)] >= 0.65))
         rough_tpr = float(np.mean(val_prob[val_valid & (y_val == 1)] >= 0.65))
         rmse_mm = float(np.sqrt(np.mean((val_out[:, 1] * 30.0 - r_val * 30.0) ** 2)))
+        slope_rmse_deg = float(np.sqrt(np.mean((val_out[:, 2] * 10.0 - s_val * 10.0) ** 2)))
 
         if overall_auc > best_auc:
             best_auc = overall_auc
@@ -142,20 +149,22 @@ def main(argv=None):
                 "flat_fpr_at_0.65": flat_fpr,
                 "rough_tpr_at_0.65": rough_tpr,
                 "rough_mm_rmse": rmse_mm,
+                "slope_deg_rmse": slope_rmse_deg,
             }
         if epoch in (1, 10, 20, 30, args.epochs):
             print(
                 f"[epoch {epoch:02d}] loss={np.mean(losses):.4f} "
                 f"val_auc={overall_auc:.4f} walk_auc={walk_auc:.4f} roll_auc={roll_auc:.4f} "
-                f"flat_fpr={flat_fpr:.3f} rough_tpr={rough_tpr:.3f} rmse={rmse_mm:.1f}mm",
+                f"flat_fpr={flat_fpr:.3f} rough_tpr={rough_tpr:.3f} rmse={rmse_mm:.1f}mm slope_rmse={slope_rmse_deg:.2f}deg",
                 flush=True,
             )
 
     p_dict = best_params["params"]
     export_doc = {
-        "schema": "terrain_estimator_mlp_v1",
+        "schema": "terrain_estimator_mlp_v2",
         "input_dim": int(features.shape[1]),
         "input_layout": "history_20x36_flat + [mode_walk, mode_roll, cmd_vx]",
+        "output_layout": "[logit_unrollable, rough_mm/30, signed_slope_deg/10]",
         "mean": mean.tolist(),
         "std": std.tolist(),
         "clip": 10.0,

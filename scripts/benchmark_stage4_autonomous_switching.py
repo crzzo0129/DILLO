@@ -18,7 +18,7 @@ import numpy as np
 
 from dillo_mjx.cem_reference import load_cem_reference
 from dillo_mjx.config_3d import Rolling3DConfig, physics_profile_3d
-from dillo_mjx.deploy_terrain import RoughTerrainConfig, inject_heightfield
+from dillo_mjx.deploy_terrain import RoughTerrainConfig, inject_heightfield, surface_height
 from dillo_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D
 from dillo_mjx.environment_3d import apply_physics_options_3d, disable_rollingquad_self_collision_3d
 from dillo_mjx.terrain_detector_3d import (
@@ -42,6 +42,7 @@ from scripts.simulate_rolling_policy_sequence import Policy, cold_history, remap
 TRACK_CFG = RoughTerrainConfig(half_size_m=10.0, grid_size=201, max_height_m=0.05, seed=901)
 START_X_M = -7.50
 TARGET_GOAL_X_M = 7.00  # 14.5 m composite course
+ALL_STAGE4_TRACKS = ("roll_first", "walk_first", "slope_test", "composite_slope_rough")
 
 
 def build_composite_track(track_name: str, seed: int) -> tuple[np.ndarray, float]:
@@ -62,18 +63,36 @@ def build_composite_track(track_name: str, seed: int) -> tuple[np.ndarray, float
         dn = dn * dn * (3.0 - 2.0 * dn)
         return up * dn
 
+    def c1_rise(x0: float, x1: float, slope_deg: float, ramp: float = 0.40) -> np.ndarray:
+        tan_t = math.tan(math.radians(abs(float(slope_deg))))
+        r = min(float(ramp), 0.45 * (x1 - x0))
+        s_up = np.clip((xx - x0) / r, 0.0, 1.0)
+        h_up = r * (s_up**3 - 0.5 * s_up**4)
+        h_mid = np.clip(xx - (x0 + r), 0.0, max(0.0, (x1 - r) - (x0 + r)))
+        s_dn = np.clip((xx - (x1 - r)) / r, 0.0, 1.0)
+        h_dn = r * (s_dn - s_dn**3 + 0.5 * s_dn**4)
+        return tan_t * (h_up + h_mid + h_dn)
+
     if track_name == "walk_first":
-        # Start flat [-7.5, -6.8] -> Rough 30mm [-6.8, -3.5] -> Flat [-3.5, +2.0] -> Rough 30mm [+2.0, +5.5] -> Flat
         gate = np.maximum(band(-6.8, -3.5), band(2.0, 5.5))
+        z_m = norm * gate * edge * 0.035
     elif track_name == "roll_first":
-        # Start flat [-7.5, -2.5] -> Rough 30mm [-2.5, +1.5] -> Flat [+1.5, +9.0]
         gate = band(-2.5, 1.5)
+        z_m = norm * gate * edge * 0.038
+    elif track_name == "slope_test":
+        # Flat [-7.5,-4.5] -> +6deg uphill [-4.5,-1.5] -> plateau [-1.5,+1.0] -> -6deg downhill [+1.0,+4.0] -> flat
+        z_m = (c1_rise(-4.5, -1.5, 6.0) - c1_rise(1.0, 4.0, 6.0)) * edge
+        z_m = np.maximum(z_m, 0.0)
+    elif track_name == "composite_slope_rough":
+        # Flat [-7.5,-5.0] -> +5deg uphill [-5.0,-2.5] -> plateau [-2.5,-0.5] -> -5deg downhill [-0.5,+2.0] -> 35mm rough [+2.0,+5.0] -> flat
+        slope_z = np.maximum(c1_rise(-5.0, -2.5, 5.0) - c1_rise(-0.5, 2.0, 5.0), 0.0)
+        rough_z = norm * band(2.0, 5.0) * 0.035
+        z_m = (slope_z + rough_z) * edge
     else:
         raise ValueError(f"Unknown track_name: {track_name!r}")
 
-    z_m = norm * gate * edge * (0.035 if track_name == "walk_first" else 0.038)
     max_z = max(float(np.max(z_m)), 0.01)
-    return (z_m / max_z).astype(np.float32).reshape(-1), max_z
+    return np.clip(z_m / max_z, 0.0, 1.0).astype(np.float32).reshape(-1), max_z
 
 
 def run_stage4_trial(task_args: dict) -> dict:
@@ -111,7 +130,9 @@ def run_stage4_trial(task_args: dict) -> dict:
         model.actuator_biasprm[ai, 1] = -pol.kps
         model.actuator_biasprm[ai, 2] = -pol.kds
 
-    start_in_roll = (strategy == "roll_only") or (strategy == "auto_switch" and track_name == "roll_first")
+    start_in_roll = (strategy == "roll_only") or (
+        strategy == "auto_switch" and track_name in ("roll_first", "slope_test", "composite_slope_rough")
+    )
     if start_in_roll:
         with np.load(task_args["handoff_bank"], allow_pickle=False) as bank:
             row_idx = seed % int(bank["qpos"].shape[0])
@@ -202,6 +223,7 @@ def run_stage4_trial(task_args: dict) -> dict:
     r2s_use_cem = False
     r2s_curl_ticks = 0
     r2s_curl_start_q = compact_q.copy()
+    det: dict = {}
 
     for tick in range(max_ticks):
         R = data.xmat[torso].reshape(3, 3)
@@ -357,7 +379,10 @@ def run_stage4_trial(task_args: dict) -> dict:
                             switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "STAND_TO_ROLL->ROLL"})
         elif mode in ("ROLL", "BRAKE_FOR_STAND"):
             pol = policies["roll"]
-            req_vx = 0.55 if mode == "ROLL" else 0.38
+            if mode == "ROLL":
+                req_vx = 0.40 if det.get("pred_signed_slope_deg", 0.0) <= -2.5 else 0.55
+            else:
+                req_vx = 0.38
             axis = R[:, 1]
             axis_err = math.atan2(-float(axis[0]), float(axis[1]))
             req_yaw = float(np.clip(-0.60 * axis_err, -0.07, 0.07))
@@ -477,19 +502,28 @@ def run_stage4_trial(task_args: dict) -> dict:
 
         R = data.xmat[torso].reshape(3, 3)
         z = float(data.qpos[2])
+        z_ground = float(
+            surface_height(
+                np,
+                np.array([float(data.qpos[0]), float(data.qpos[1])], dtype=np.float32),
+                samples,
+                cfg_for_xml,
+            )
+        )
+        z_agl = z - z_ground
         if abs(float(data.qpos[1])) > 3.5:
             failed = True
             fail_reason = "lateral"
             break
         if mode == "WALK":
             tilt = math.acos(float(np.clip(R[2, 2], -1.0, 1.0)))
-            if z < 0.08 or z > 0.55 or tilt > 1.1:
+            if z_agl < 0.08 or z_agl > 0.55 or tilt > 1.1:
                 failed = True
                 fail_reason = "walk_fall"
                 break
         elif mode in ("ROLL", "BRAKE_FOR_STAND"):
             axis_tilt = math.acos(float(np.clip(abs(R[1, 1]), 0.0, 1.0)))
-            if z < 0.05 or z > 0.55 or axis_tilt > 0.90:
+            if z_agl < 0.05 or z_agl > 0.55 or axis_tilt > 0.90:
                 failed = True
                 fail_reason = "roll_tip"
                 break
@@ -534,6 +568,7 @@ def main(argv=None):
     parser.add_argument("--xml", type=Path, default=DEFAULT_ROLL_XML)
     parser.add_argument("--s2r-mode", choices=("cem_crouch", "ppo"), default="cem_crouch")
     parser.add_argument("--cem-controller", type=Path, default=Path("results/rollingquad_abd10_high_speed_zero_contact_refine_smoke/01_zero_contact_speed_refine/best_phase_controller.json"))
+    parser.add_argument("--tracks", nargs="+", choices=ALL_STAGE4_TRACKS, default=("roll_first", "walk_first"))
     parser.add_argument("--seeds", type=int, default=4)
     parser.add_argument("--max-seconds", type=float, default=30.0)
     parser.add_argument("--crouch-ramp-s", type=float, default=0.0)
@@ -543,7 +578,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     tasks = []
-    for track in ("roll_first", "walk_first"):
+    for track in args.tracks:
         for strategy in ("walk_only", "roll_only", "auto_switch"):
             for s in range(args.seeds):
                 tasks.append({
@@ -575,7 +610,7 @@ def main(argv=None):
         "|---|---|---:|---:|---:|---:|---:|---:|",
     ]
     summary = {}
-    for track in ("roll_first", "walk_first"):
+    for track in args.tracks:
         for strategy in ("walk_only", "roll_only", "auto_switch"):
             grp = [r for r in rows if r["track"] == track and r["strategy"] == strategy]
             agg = {

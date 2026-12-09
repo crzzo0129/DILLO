@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 import inspect
 import json
@@ -21,6 +22,10 @@ from dillo_mjx.deployment_rolling_3d import (
     ROLLING_DEPLOY_OBSERVATION_SIZE_3D,
     controller_action_to_effective_action_3d,
     effective_action_to_controller_action_3d,
+)
+from dillo_mjx.deployment_walking_v2 import (
+    mirror_deploy_action,
+    mirror_deploy_observation,
 )
 from dillo_mjx.environment_3d import (
     FORWARD_COMMAND_LOOKUP_SPEEDS_M_S,
@@ -184,6 +189,12 @@ def parse_args(argv=None):
                         help="asymmetric penalty multiplier when smoothed forward speed exceeds command")
     parser.add_argument("--yaw-tracking-weight", type=float,
                         help="override command-conditioned yaw tracking reward weight")
+    parser.add_argument("--yaw-cost-weight", type=float, default=None,
+                        help="straight-line Huber yaw heading penalty weight")
+    parser.add_argument("--lateral-drift-cost-weight", type=float, default=None,
+                        help="straight-line Huber lateral drift penalty weight")
+    parser.add_argument("--mirror-weight", type=float, default=0.0,
+                        help="L/R mirror equivariance loss weight on rolling actor")
     parser.add_argument("--resample-commands-on-reset", action="store_true",
                         help="resample variable command segments at every snapshot reset")
     parser.add_argument("--deceleration-command-probability", type=float, default=None,
@@ -347,6 +358,7 @@ def parse_args(argv=None):
     for value, name in (
         (args.dr_strength, "--dr-strength"),
         (args.student_anchor_weight, "--student-anchor-weight"),
+        (args.mirror_weight, "--mirror-weight"),
         (args.observation_noise_scale, "--observation-noise-scale"),
         (args.fixed_eval_observation_noise_scale, "--fixed-eval-observation-noise-scale"),
         (args.entropy_cost, "--entropy-cost"),
@@ -365,6 +377,8 @@ def parse_args(argv=None):
         "yaw_tracking_weight",
         "roll_progress_weight",
         "forward_velocity_huber_weight",
+        "yaw_cost_weight",
+        "lateral_drift_cost_weight",
     ):
         value = getattr(args, name)
         if value is not None and (not args.command_conditioned or not math.isfinite(value) or value < 0):
@@ -464,6 +478,59 @@ def parse_args(argv=None):
         if args.envs % args.max_devices or args.eval_envs % args.max_devices:
             parser.error("training and evaluation envs must divide across devices")
     return args
+
+
+@contextmanager
+def rolling_actor_mirror_scope(
+    loss_module,
+    *,
+    weight: float,
+    array_module,
+    stop_gradient,
+    use_abduction: bool,
+):
+    """Add L/R mirror equivariance loss to the rolling PPO Actor objective."""
+    if weight <= 0.0:
+        yield
+        return
+
+    original = loss_module.compute_ppo_loss
+
+    def compute_with_mirror(params, normalizer_params, data, rng, ppo_network, **kwargs):
+        base_loss, metrics = original(
+            params, normalizer_params, data, rng, ppo_network, **kwargs
+        )
+        observation = data.observation
+        state_obs = observation["state"] if isinstance(observation, dict) else observation
+        mirrored_state = mirror_deploy_observation(array_module, state_obs)
+        mirrored_obs = (
+            {**observation, "state": mirrored_state}
+            if isinstance(observation, dict)
+            else mirrored_state
+        )
+        policy_apply = ppo_network.policy_network.apply
+        distribution = ppo_network.parametric_action_distribution
+        canonical_logits = policy_apply(normalizer_params, params.policy, observation)
+        mirrored_logits = policy_apply(normalizer_params, params.policy, mirrored_obs)
+        canonical = stop_gradient(distribution.mode(canonical_logits))
+        mirrored_act = distribution.mode(mirrored_logits)
+        if use_abduction:
+            mirrored_cmp = mirror_deploy_action(array_module, mirrored_act)
+        else:
+            perm8 = array_module.asarray((2, 3, 0, 1, 6, 7, 4, 5))
+            mirrored_cmp = mirrored_act[..., perm8]
+        consistency = array_module.mean(array_module.square(mirrored_cmp - canonical))
+        weighted = weight * consistency
+        metrics = dict(metrics)
+        metrics["actor_mirror_loss"] = consistency
+        metrics["actor_mirror_weighted_loss"] = weighted
+        return base_loss + weighted, metrics
+
+    loss_module.compute_ppo_loss = compute_with_mirror
+    try:
+        yield
+    finally:
+        loss_module.compute_ppo_loss = original
 
 
 def _float(value):
@@ -608,7 +675,9 @@ def main(argv=None):
             ("forward_velocity_huber", args.forward_velocity_huber_weight),
             ("forward_velocity_sigma_m_s", args.forward_velocity_sigma),
             ("use_smoothed_forward_velocity", args.use_smoothed_forward_velocity),
-            ("overspeed_huber_multiplier", args.overspeed_huber_multiplier)) if value is not None}
+            ("overspeed_huber_multiplier", args.overspeed_huber_multiplier),
+            ("yaw_cost", args.yaw_cost_weight),
+            ("lateral_drift_cost", args.lateral_drift_cost_weight)) if value is not None}
         reward_config = replace(reward_config, **overrides)
     critic_observation_size = ROLLING_STUDENT_PPO_CRITIC_OBSERVATION_SIZE_3D + (3 if args.command_conditioned else 0)
 
@@ -1118,35 +1187,43 @@ def main(argv=None):
         flush=True,
     )
     started = time.perf_counter()
+    from brax.training.agents.ppo import losses as ppo_losses
     from dillo_mjx.rolling_ppo_gradient_diagnostics import train_with_gradient_diagnostics
-    _, final_params, final_metrics = train_with_gradient_diagnostics(
-        ppo, enabled=args.gradient_diagnostics,
-        environment=train_env,
-        eval_env=eval_env,
-        wrap_env_fn=wrap_rolling_student_dr_3d,
-        randomization_fn=randomization_fn,
-        restore_params=restore_params,
-        num_timesteps=args.steps,
-        episode_length=args.episode_length,
-        action_repeat=1,
-        num_envs=args.envs,
-        num_eval_envs=args.eval_envs,
-        num_evals=args.num_evals,
-        learning_rate=args.learning_rate,
-        entropy_cost=args.entropy_cost,
-        discounting=args.discounting,
-        reward_scaling=args.reward_scaling,
-        unroll_length=args.unroll_length,
-        batch_size=args.batch_size,
-        num_minibatches=args.num_minibatches,
-        num_updates_per_batch=args.updates_per_batch,
-        normalize_observations=True,
-        deterministic_eval=True,
-        network_factory=network_factory,
-        seed=args.seed,
-        progress_fn=progress,
-        **optional_train_kwargs,
-    )
+    with rolling_actor_mirror_scope(
+        ppo_losses,
+        weight=args.mirror_weight,
+        array_module=jp,
+        stop_gradient=jax.lax.stop_gradient,
+        use_abduction=args.abduction_action_scale > 0.0,
+    ):
+        _, final_params, final_metrics = train_with_gradient_diagnostics(
+            ppo, enabled=args.gradient_diagnostics,
+            environment=train_env,
+            eval_env=eval_env,
+            wrap_env_fn=wrap_rolling_student_dr_3d,
+            randomization_fn=randomization_fn,
+            restore_params=restore_params,
+            num_timesteps=args.steps,
+            episode_length=args.episode_length,
+            action_repeat=1,
+            num_envs=args.envs,
+            num_eval_envs=args.eval_envs,
+            num_evals=args.num_evals,
+            learning_rate=args.learning_rate,
+            entropy_cost=args.entropy_cost,
+            discounting=args.discounting,
+            reward_scaling=args.reward_scaling,
+            unroll_length=args.unroll_length,
+            batch_size=args.batch_size,
+            num_minibatches=args.num_minibatches,
+            num_updates_per_batch=args.updates_per_batch,
+            normalize_observations=True,
+            deterministic_eval=True,
+            network_factory=network_factory,
+            seed=args.seed,
+            progress_fn=progress,
+            **optional_train_kwargs,
+        )
     params_path = args.out / "params_final"
     model_io.save_params(params_path, final_params)
 

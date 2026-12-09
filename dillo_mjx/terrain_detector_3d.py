@@ -248,7 +248,7 @@ class LearnedTerrainEstimator:
         flat_confirm_steps: int = 50,
     ):
         doc = json.loads(Path(json_path).read_text(encoding="utf-8"))
-        if doc.get("schema") != "terrain_estimator_mlp_v1":
+        if doc.get("schema") not in ("terrain_estimator_mlp_v1", "terrain_estimator_mlp_v2"):
             raise ValueError(f"Unsupported terrain estimator schema: {doc.get('schema')!r}")
         self.mean = np.asarray(doc["mean"], dtype=np.float32)
         self.std = np.asarray(doc["std"], dtype=np.float32)
@@ -271,10 +271,11 @@ class LearnedTerrainEstimator:
     def reset(self) -> None:
         self._last_mode: str | None = None
         self._prob_ema: float | None = None
+        self._slope_ema: float | None = None
         self._rough_streak = 0
         self._flat_streak = 0
 
-    def _forward(self, x_raw: np.ndarray) -> tuple[float, float]:
+    def _forward(self, x_raw: np.ndarray) -> tuple[float, float, float]:
         x = np.clip((x_raw - self.mean) / self.std, -self.clip, self.clip)
         for act, kernel, bias in self.layers:
             x = x @ kernel + bias
@@ -283,7 +284,8 @@ class LearnedTerrainEstimator:
         logit = float(np.clip(x[0], -30.0, 30.0))
         p_rough = 1.0 / (1.0 + math.exp(-logit))
         pred_mm = float(x[1]) * 30.0
-        return p_rough, pred_mm
+        pred_slope_deg = float(x[2]) * 10.0 if x.shape[0] >= 3 else 0.0
+        return p_rough, pred_mm, pred_slope_deg
 
     def update(
         self,
@@ -301,6 +303,7 @@ class LearnedTerrainEstimator:
             raise ValueError(f"Expected (20, 36) history, got {hist.shape}")
         if self._last_mode is not None and self._last_mode != mode:
             self._prob_ema = None
+            self._slope_ema = None
             self._rough_streak = 0
             self._flat_streak = 0
         self._last_mode = mode
@@ -311,11 +314,13 @@ class LearnedTerrainEstimator:
                 np.array([1.0 if mode == "walk" else 0.0, 1.0 if mode == "roll" else 0.0, float(cmd_vx)], dtype=np.float32),
             ]
         )
-        p_raw, pred_mm = self._forward(feat)
+        p_raw, pred_mm, pred_slope_deg = self._forward(feat)
         if self._prob_ema is None:
             self._prob_ema = p_raw
+            self._slope_ema = pred_slope_deg
         else:
             self._prob_ema = (1.0 - self.ema_alpha) * self._prob_ema + self.ema_alpha * p_raw
+            self._slope_ema = (1.0 - self.ema_alpha) * self._slope_ema + self.ema_alpha * pred_slope_deg
 
         if self._prob_ema >= self.rough_high:
             self._rough_streak += 1
@@ -334,6 +339,7 @@ class LearnedTerrainEstimator:
             "roughness_score": float(self._prob_ema),
             "p_rough_raw": float(p_raw),
             "pred_rough_mm": float(pred_mm),
+            "pred_signed_slope_deg": float(self._slope_ema),
             "bump_score": float(self._prob_ema),
             "stall_score": float(self._prob_ema) if mode == "roll" else 0.0,
             "rough_streak": int(self._rough_streak),

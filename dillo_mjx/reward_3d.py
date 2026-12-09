@@ -252,7 +252,7 @@ def reward_terms_3d(xp, config: Rolling3DRewardConfig, inputs):
             -xp.square(inputs["yaw"]) / config.yaw_sigma_rad**2
         ),
         **{
-            name: -value
+            name: -not_turning * value
             for name, value in stability_cost_terms.items()
         },
         "recovery": config.recovery * recovery_delta,

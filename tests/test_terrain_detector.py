@@ -127,3 +127,50 @@ def test_learned_terrain_estimator_json_roundtrip(tmp_path):
     for _ in range(5):
         out = est.update(hist, scale, mode="roll", cmd_vx=0.55)
     assert out["flat_confirmed"]
+
+
+def test_local_terrain_stats_detrends_signed_slopes():
+    from dillo_mjx.deploy_terrain import RoughTerrainConfig
+    from scripts.benchmark_terrain_boundary import build_heightfield_samples
+    from scripts.collect_terrain_estimator_data import local_terrain_stats
+
+    cfg = RoughTerrainConfig(max_height_m=0.5, seed=1)
+    for target_deg in (-6.0, 6.0):
+        samples, max_z = build_heightfield_samples(
+            terrain_type="slope", level=target_deg, seed=1, mode="walk", config=cfg, smooth_passes=0
+        )
+        ptv_mm, signed_deg = local_terrain_stats(3.0, 0.0, samples, max_z, cfg, window_m=0.35)
+        assert ptv_mm < 1.0
+        assert abs(signed_deg - target_deg) < 0.3
+
+
+def test_learned_terrain_estimator_v2_signed_slope_roundtrip(tmp_path):
+    import json
+
+    w0 = np.zeros((723, 128), dtype=np.float32)
+    b0 = np.zeros((128,), dtype=np.float32)
+    w1 = np.zeros((128, 64), dtype=np.float32)
+    b1 = np.zeros((64,), dtype=np.float32)
+    w2 = np.zeros((64, 3), dtype=np.float32)
+    b2 = np.array([-3.0, 0.1, -0.6], dtype=np.float32)
+    doc = {
+        "schema": "terrain_estimator_mlp_v2",
+        "input_dim": 723,
+        "mean": np.zeros(723, dtype=np.float32).tolist(),
+        "std": np.ones(723, dtype=np.float32).tolist(),
+        "clip": 10.0,
+        "layers": [
+            {"name": "hidden_0", "activation": "elu", "kernel": w0.tolist(), "bias": b0.tolist()},
+            {"name": "hidden_1", "activation": "elu", "kernel": w1.tolist(), "bias": b1.tolist()},
+            {"name": "head", "activation": "linear", "kernel": w2.tolist(), "bias": b2.tolist()},
+        ],
+    }
+    p = tmp_path / "est_v2.json"
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    est = LearnedTerrainEstimator(p, rough_confirm_steps=2, flat_confirm_steps=2)
+    hist = _make_history(roll_rate=4.2)
+    scale = np.full(12, 0.8, dtype=np.float32)
+    for _ in range(3):
+        out = est.update(hist, scale, mode="roll", cmd_vx=0.55)
+    assert out["flat_confirmed"]
+    assert abs(out["pred_signed_slope_deg"] - (-6.0)) < 0.1

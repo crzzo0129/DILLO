@@ -17,7 +17,7 @@ import mujoco
 import numpy as np
 
 from dillo_mjx.config_3d import Rolling3DConfig, physics_profile_3d
-from dillo_mjx.deploy_terrain import RoughTerrainConfig, inject_heightfield, limit_collision_hulls
+from dillo_mjx.deploy_terrain import RoughTerrainConfig, inject_heightfield, limit_collision_hulls, surface_height
 from dillo_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D
 from dillo_mjx.environment_3d import apply_physics_options_3d, disable_rollingquad_self_collision_3d
 from scripts.benchmark_stage3a_detector import build_strip_heightfield
@@ -52,7 +52,7 @@ def local_terrain_stats(
     config: RoughTerrainConfig,
     window_m: float = 0.35,
 ) -> tuple[float, float]:
-    """Return (peak_to_valley_mm, slope_deg) inside +-window_m around (x, y)."""
+    """Return plane-detrended (rough_ptv_mm, signed_slope_deg) in +-window_m around (x, y)."""
     grid = samples.reshape(config.grid_size, config.grid_size) * float(max_z)
     step_m = 2.0 * config.half_size_m / (config.grid_size - 1)
     cx = (x + config.half_size_m) / step_m
@@ -65,15 +65,16 @@ def local_terrain_stats(
     patch = grid[iy0:iy1, ix0:ix1]
     if patch.size == 0:
         return 0.0, 0.0
-    ptv_mm = float((np.max(patch) - np.min(patch)) * 1000.0)
-    # Local directional slope along +x around robot center
-    x_back = max(0, min(config.grid_size - 1, int(round(cx)) - r))
-    x_fwd = max(0, min(config.grid_size - 1, int(round(cx)) + r))
-    y_c = max(0, min(config.grid_size - 1, int(round(cy))))
-    dx = max((x_fwd - x_back) * step_m, 1e-4)
-    dz = float(grid[y_c, x_fwd] - grid[y_c, x_back])
-    slope_deg = abs(math.degrees(math.atan2(dz, dx)))
-    return ptv_mm, slope_deg
+    xs_local = (np.arange(ix0, ix1, dtype=np.float64) * step_m - config.half_size_m) - float(x)
+    ys_local = (np.arange(iy0, iy1, dtype=np.float64) * step_m - config.half_size_m) - float(y)
+    dx_grid, dy_grid = np.meshgrid(xs_local, ys_local, indexing="xy")
+    A = np.column_stack([dx_grid.ravel(), dy_grid.ravel(), np.ones(patch.size, dtype=np.float64)])
+    coeffs, _, _, _ = np.linalg.lstsq(A, patch.ravel().astype(np.float64), rcond=None)
+    a = float(coeffs[0])
+    residual = patch.ravel().astype(np.float64) - A @ coeffs
+    rough_ptv_mm = float((np.max(residual) - np.min(residual)) * 1000.0)
+    signed_slope_deg = float(math.degrees(math.atan(a)))
+    return rough_ptv_mm, signed_slope_deg
 
 
 def collect_one_episode(task_args: dict) -> dict:
@@ -106,8 +107,9 @@ def collect_one_episode(task_args: dict) -> dict:
     else:
         samples, max_z = build_strip_heightfield(scenario=kind, seed=seed, config=cfg)
 
+    cfg_for_xml = RoughTerrainConfig(max_height_m=max(float(max_z), 0.015), seed=seed)
     model = mujoco.MjModel.from_xml_string(
-        inject_heightfield(base_xml, RoughTerrainConfig(max_height_m=max_z, seed=seed))
+        inject_heightfield(base_xml, cfg_for_xml)
     )
     model.hfield_data[:] = samples
     geom_name = "rollingquad_2" if mode == "walk" else "rollingquad_2_abd10_convex"
@@ -124,13 +126,14 @@ def collect_one_episode(task_args: dict) -> dict:
     model.actuator_biasprm[ai, 1] = -policy.kps
     model.actuator_biasprm[ai, 2] = -policy.kds
 
+    spawn_h = float(surface_height(np, np.array([0.0, 0.0], dtype=np.float32), samples, cfg_for_xml))
     if mode == "walk":
         mujoco.mj_resetDataKeyframe(model, data, model.key("stand").id)
         data.qpos[qi] = policy.center
         data.qvel[:] = 0.0
         data.ctrl[ai] = policy.center
         mujoco.mj_forward(model, data)
-        data.qpos[2] += 0.0005 - robot_lowest_z(model, data)
+        data.qpos[2] += (spawn_h + 0.0005) - robot_lowest_z(model, data)
         mujoco.mj_forward(model, data)
         history = cold_history()
         last_action = np.zeros(12, dtype=np.float32)
@@ -147,8 +150,8 @@ def collect_one_episode(task_args: dict) -> dict:
         data.qpos[1] = 0.0
         mujoco.mj_forward(model, data)
         low_z = robot_lowest_z(model, data)
-        if low_z < 0.0005:
-            data.qpos[2] += 0.0005 - low_z
+        if low_z < spawn_h + 0.0005:
+            data.qpos[2] += (spawn_h + 0.0005) - low_z
             mujoco.mj_forward(model, data)
         history[:, 6:9] = cmd
         history[:, 9:12] = np.array([0.0, 0.0, 1.0], dtype=np.float32)
@@ -156,6 +159,9 @@ def collect_one_episode(task_args: dict) -> dict:
 
     repeat = max(1, round(CONTROL_DT_S / float(model.opt.timestep)))
     steps = int(task_args.get("steps", 450))
+    gyro_bias = rng.uniform(-0.03, 0.03, size=3).astype(np.float32) if noise_scale > 0.0 else np.zeros(3, dtype=np.float32)
+    grav_bias = rng.uniform(-0.015, 0.015, size=3).astype(np.float32) if noise_scale > 0.0 else np.zeros(3, dtype=np.float32)
+    enc_bias = rng.uniform(-0.01, 0.01, size=12).astype(np.float32) if noise_scale > 0.0 else np.zeros(12, dtype=np.float32)
 
     features_list = []
     labels_list = []
@@ -174,6 +180,9 @@ def collect_one_episode(task_args: dict) -> dict:
         frame[12:24] = data.qpos[qi] - policy.center
         frame[24:36] = last_action
         if noise_scale > 0.0:
+            frame[0:3] += gyro_bias
+            frame[3:6] += grav_bias
+            frame[12:24] += enc_bias
             frame = frame + noise_scale * FRAME_NOISE_SIGMA * rng.normal(size=36).astype(np.float32)
 
         history = np.roll(history, 1, axis=0)
@@ -185,8 +194,9 @@ def collect_one_episode(task_args: dict) -> dict:
 
         if tick >= warmup_ticks and tick % 2 == 0:
             x, y = float(data.qpos[0]), float(data.qpos[1])
-            # Look slightly ahead/centered at robot footprint (+0.12m forward bias)
-            ptv_mm, slope_deg = local_terrain_stats(x + 0.08, y, samples, max_z, cfg, window_m=0.35)
+            ptv_mm, slope_deg = local_terrain_stats(x + 0.08, y, samples, max_z, cfg_for_xml, window_m=0.35)
+            # Label 1 (UNROLLABLE / must WALK): rough >= 17mm OR uphill >= +2.5 deg.
+            # Label 0 (ROLLABLE): smooth <= 9mm AND NOT uphill (signed_slope_deg <= +1.0 deg, covers flat & smooth downhill).
             if ptv_mm >= 17.0 or slope_deg >= 2.5:
                 y_bin = 1
             elif ptv_mm <= 9.0 and slope_deg <= 1.0:
@@ -214,12 +224,14 @@ def collect_one_episode(task_args: dict) -> dict:
         if failed or abs(float(data.qpos[1])) > 1.35:
             break
         R = data.xmat[torso].reshape(3, 3)
-        z = float(data.qpos[2])
+        z_agl = float(data.qpos[2]) - float(
+            surface_height(np, np.array([data.qpos[0], data.qpos[1]], dtype=np.float32), samples, cfg_for_xml)
+        )
         if mode == "walk":
-            if z < 0.09 or z > 0.55 or math.acos(float(np.clip(R[2, 2], -1.0, 1.0))) > 1.05:
+            if z_agl < 0.09 or z_agl > 0.55 or math.acos(float(np.clip(R[2, 2], -1.0, 1.0))) > 1.05:
                 break
         else:
-            if z < 0.06 or z > 0.55 or math.acos(float(np.clip(abs(R[1, 1]), 0.0, 1.0))) > 0.90:
+            if z_agl < 0.06 or z_agl > 0.55 or math.acos(float(np.clip(abs(R[1, 1]), 0.0, 1.0))) > 0.90:
                 break
 
     n = len(features_list)
@@ -254,7 +266,9 @@ def main(argv=None):
     walk_terrains = [
         ("rough", 0.0, 1), ("rough", 0.0, 1), ("rough", 0.005, 1),
         ("rough", 0.015, 1), ("rough", 0.025, 1), ("rough", 0.030, 1),
-        ("rough", 0.035, 1), ("rough", 0.030, 4), ("slope", 6.0, 0),
+        ("rough", 0.035, 1), ("rough", 0.030, 4),
+        ("slope", 3.0, 0), ("slope", 6.0, 0), ("slope", 10.0, 0),
+        ("slope", -3.0, 0), ("slope", -6.0, 0), ("slope", -10.0, 0),
         ("walk_rough30_to_flat", 0.030, 1), ("walk_rough30_to_flat", 0.030, 1),
         ("walk_rough30_control", 0.030, 1),
     ]
@@ -282,7 +296,9 @@ def main(argv=None):
     roll_terrains = [
         ("rough", 0.0, 1), ("rough", 0.0, 1), ("rough", 0.005, 1),
         ("rough", 0.015, 1), ("rough", 0.025, 1), ("rough", 0.030, 1),
-        ("rough", 0.035, 4), ("slope", 3.0, 0), ("slope", 6.0, 0),
+        ("rough", 0.035, 4),
+        ("slope", 3.0, 0), ("slope", 6.0, 0), ("slope", 10.0, 0),
+        ("slope", -3.0, 0), ("slope", -6.0, 0), ("slope", -10.0, 0),
         ("roll_flat_to_rough30", 0.030, 1), ("roll_flat_to_rough30", 0.030, 1),
         ("roll_flat_to_slope6", 6.0, 0),
     ]
