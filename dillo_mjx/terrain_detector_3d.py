@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
+from pathlib import Path
 import numpy as np
 
 
@@ -229,4 +231,114 @@ class ModeSwitchStateMachine:
             "applied_vx": float(applied_vx),
             "transition_event": event,
             "time_in_state_s": float(self.time_in_state_s),
+        }
+
+
+class LearnedTerrainEstimator:
+    """Pure-NumPy online inference wrapper for Stage 3B terrain_estimator.json."""
+
+    def __init__(
+        self,
+        json_path: Path,
+        *,
+        ema_alpha: float = 0.15,
+        rough_high: float = 0.65,
+        flat_low: float = 0.30,
+        rough_confirm_steps: int = 8,
+        flat_confirm_steps: int = 35,
+    ):
+        doc = json.loads(Path(json_path).read_text(encoding="utf-8"))
+        if doc.get("schema") != "terrain_estimator_mlp_v1":
+            raise ValueError(f"Unsupported terrain estimator schema: {doc.get('schema')!r}")
+        self.mean = np.asarray(doc["mean"], dtype=np.float32)
+        self.std = np.asarray(doc["std"], dtype=np.float32)
+        self.clip = float(doc.get("clip", 10.0))
+        self.layers = [
+            (
+                layer["activation"],
+                np.asarray(layer["kernel"], dtype=np.float32),
+                np.asarray(layer["bias"], dtype=np.float32),
+            )
+            for layer in doc["layers"]
+        ]
+        self.ema_alpha = float(ema_alpha)
+        self.rough_high = float(rough_high)
+        self.flat_low = float(flat_low)
+        self.rough_confirm_steps = int(rough_confirm_steps)
+        self.flat_confirm_steps = int(flat_confirm_steps)
+        self.reset()
+
+    def reset(self) -> None:
+        self._last_mode: str | None = None
+        self._prob_ema: float | None = None
+        self._rough_streak = 0
+        self._flat_streak = 0
+
+    def _forward(self, x_raw: np.ndarray) -> tuple[float, float]:
+        x = np.clip((x_raw - self.mean) / self.std, -self.clip, self.clip)
+        for act, kernel, bias in self.layers:
+            x = x @ kernel + bias
+            if act == "elu":
+                x = np.where(x >= 0.0, x, np.expm1(x))
+        logit = float(np.clip(x[0], -30.0, 30.0))
+        p_rough = 1.0 / (1.0 + math.exp(-logit))
+        pred_mm = float(x[1]) * 30.0
+        return p_rough, pred_mm
+
+    def update(
+        self,
+        history_20x36: np.ndarray,
+        action_scale: np.ndarray,
+        *,
+        mode: str,
+        cmd_vx: float,
+    ) -> dict:
+        del action_scale
+        if mode not in ("walk", "roll"):
+            raise ValueError(f"Unsupported mode: {mode!r}")
+        hist = np.asarray(history_20x36, dtype=np.float32)
+        if hist.shape != (20, 36):
+            raise ValueError(f"Expected (20, 36) history, got {hist.shape}")
+        if self._last_mode is not None and self._last_mode != mode:
+            self._prob_ema = None
+            self._rough_streak = 0
+            self._flat_streak = 0
+        self._last_mode = mode
+
+        feat = np.concatenate(
+            [
+                hist.reshape(-1),
+                np.array([1.0 if mode == "walk" else 0.0, 1.0 if mode == "roll" else 0.0, float(cmd_vx)], dtype=np.float32),
+            ]
+        )
+        p_raw, pred_mm = self._forward(feat)
+        if self._prob_ema is None:
+            self._prob_ema = p_raw
+        else:
+            self._prob_ema = (1.0 - self.ema_alpha) * self._prob_ema + self.ema_alpha * p_raw
+
+        if self._prob_ema >= self.rough_high:
+            self._rough_streak += 1
+            self._flat_streak = 0
+        elif self._prob_ema <= self.flat_low:
+            self._flat_streak += 1
+            self._rough_streak = 0
+        else:
+            self._rough_streak = 0
+            self._flat_streak = 0
+
+        rough_confirmed = self._rough_streak >= self.rough_confirm_steps
+        flat_confirmed = self._flat_streak >= self.flat_confirm_steps
+        return {
+            "mode": mode,
+            "roughness_score": float(self._prob_ema),
+            "p_rough_raw": float(p_raw),
+            "pred_rough_mm": float(pred_mm),
+            "bump_score": float(self._prob_ema),
+            "stall_score": float(self._prob_ema) if mode == "roll" else 0.0,
+            "rough_streak": int(self._rough_streak),
+            "flat_streak": int(self._flat_streak),
+            "rough_confirmed": bool(rough_confirmed),
+            "flat_confirmed": bool(flat_confirmed),
+            "trigger_source": f"{mode}_learned" if rough_confirmed else "none",
         }

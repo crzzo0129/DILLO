@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from dillo_mjx.terrain_detector_3d import (
+    LearnedTerrainEstimator,
     ModeSwitchStateMachine,
     ProprioceptiveTerrainDetector,
     TerrainDetectorConfig,
@@ -87,3 +88,42 @@ def test_mode_switch_fsm_dwell_and_brake_interlock():
     out = fsm.step(rough, cmd_vx=0.55, dt_s=0.02, est_speed_m_s=0.40)
     assert out["state"] == "ROLL_TO_STAND"
     assert out["applied_vx"] == 0.0
+
+
+def test_learned_terrain_estimator_json_roundtrip(tmp_path):
+    import json
+
+    w0 = np.zeros((723, 128), dtype=np.float32)
+    b0 = np.zeros((128,), dtype=np.float32)
+    w1 = np.zeros((128, 64), dtype=np.float32)
+    b1 = np.zeros((64,), dtype=np.float32)
+    w2 = np.zeros((64, 2), dtype=np.float32)
+    # Positive weight on mode_walk (index 720) -> rough logit positive in walk, negative in roll
+    w0[720, 0] = 1.0
+    w1[0, 0] = 1.0
+    w2[0, 0] = 5.0
+    b2 = np.array([-2.0, 0.5], dtype=np.float32)
+    doc = {
+        "schema": "terrain_estimator_mlp_v1",
+        "input_dim": 723,
+        "mean": np.zeros(723, dtype=np.float32).tolist(),
+        "std": np.ones(723, dtype=np.float32).tolist(),
+        "clip": 10.0,
+        "layers": [
+            {"name": "hidden_0", "activation": "elu", "kernel": w0.tolist(), "bias": b0.tolist()},
+            {"name": "hidden_1", "activation": "elu", "kernel": w1.tolist(), "bias": b1.tolist()},
+            {"name": "head", "activation": "linear", "kernel": w2.tolist(), "bias": b2.tolist()},
+        ],
+    }
+    json_path = tmp_path / "est.json"
+    json_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    est = LearnedTerrainEstimator(json_path, rough_confirm_steps=3, flat_confirm_steps=3)
+    hist = _make_history(roll_rate=4.0)
+    scale = np.full(12, 0.5, dtype=np.float32)
+    for _ in range(5):
+        out = est.update(hist, scale, mode="walk", cmd_vx=0.40)
+    assert out["rough_confirmed"]
+    for _ in range(5):
+        out = est.update(hist, scale, mode="roll", cmd_vx=0.55)
+    assert out["flat_confirmed"]

@@ -21,6 +21,7 @@ from dillo_mjx.deploy_terrain import RoughTerrainConfig, inject_heightfield, lim
 from dillo_mjx.deployment_rolling_3d import CONTROLLER_JOINT_NAMES_3D
 from dillo_mjx.environment_3d import apply_physics_options_3d, disable_rollingquad_self_collision_3d
 from dillo_mjx.terrain_detector_3d import (
+    LearnedTerrainEstimator,
     ModeSwitchStateMachine,
     ProprioceptiveTerrainDetector,
 )
@@ -151,7 +152,11 @@ def run_stage3a_trial(task_args: dict) -> dict:
         history[:, 6:9] = cmd
         history[:, 9:12] = np.array([0.0, 0.0, 1.0], dtype=np.float32)
 
-    detector = ProprioceptiveTerrainDetector()
+    detector = (
+        LearnedTerrainEstimator(Path(task_args["estimator_json"]))
+        if task_args.get("estimator_json")
+        else ProprioceptiveTerrainDetector()
+    )
     fsm = ModeSwitchStateMachine(initial_state="ROLL" if mode == "roll" else "WALK")
     repeat = max(1, round(CONTROL_DT_S / float(model.opt.timestep)))
 
@@ -267,6 +272,7 @@ def main(argv=None):
     parser.add_argument("--handoff-bank", type=Path, required=True)
     parser.add_argument("--walk-xml", type=Path, default=DEFAULT_WALK_XML)
     parser.add_argument("--roll-xml", type=Path, default=DEFAULT_ROLL_XML)
+    parser.add_argument("--estimator-json", type=Path, default=None, help="optional Stage 3B terrain_estimator.json")
     parser.add_argument("--seeds", type=int, default=4)
     parser.add_argument("--workers", type=int, default=10)
     parser.add_argument("--out", type=Path, required=True)
@@ -286,6 +292,7 @@ def main(argv=None):
             "policy_path": str(pol.resolve()),
             "xml_path": str(xml_p.resolve()),
             "handoff_bank": str(args.handoff_bank.resolve()),
+            "estimator_json": str(args.estimator_json.resolve()) if args.estimator_json is not None else None,
         }
         for sc, pol, xml_p in scenarios
         for s in range(args.seeds)
