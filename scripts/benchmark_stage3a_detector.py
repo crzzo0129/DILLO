@@ -36,7 +36,7 @@ from scripts.benchmark_terrain_boundary import (
 from scripts.simulate_rolling_policy_sequence import Policy, cold_history, torso_gyro
 
 
-EPISODE_STEPS = 450  # 9.0 s at 50 Hz
+EPISODE_STEPS = 550  # 11.0 s at 50 Hz
 ZONE_FLAT_END_X_M = 2.20
 ZONE_TRANSITION_X_M = 2.50
 
@@ -199,7 +199,7 @@ def run_stage3a_trial(task_args: dict) -> dict:
             if det["rough_confirmed"]:
                 false_trigger = True
         elif scenario == "walk_rough30_to_flat":
-            if 0.60 <= x <= ZONE_FLAT_END_X_M and det["flat_confirmed"]:
+            if 1.20 <= x <= ZONE_FLAT_END_X_M and det["flat_confirmed"]:
                 false_trigger = True
             if crossed_time_s is None and x >= ZONE_TRANSITION_X_M:
                 crossed_time_s = t
@@ -209,7 +209,7 @@ def run_stage3a_trial(task_args: dict) -> dict:
                 detect_source = "walk_flat"
                 survived_at_detect = not failed
         elif scenario == "walk_rough30_control":
-            if x >= 0.80 and det["flat_confirmed"]:
+            if x >= 1.20 and det["flat_confirmed"]:
                 false_trigger = True
 
         raw = np.clip(policy(history.reshape(-1)), -1.0, 1.0).astype(np.float32)

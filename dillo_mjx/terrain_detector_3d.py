@@ -11,7 +11,7 @@ import numpy as np
 class TerrainDetectorConfig:
     """Calibrated thresholds for 50 Hz 20x36 proprioceptive history."""
 
-    ema_alpha: float = 0.15
+    ema_alpha: float = 0.12
 
     # Walk baseline (Stage 1: flat 0 mm gyro_hf=0.304, grav_jitter=0.0052).
     walk_gyro_hf_flat: float = 0.305
@@ -19,19 +19,19 @@ class TerrainDetectorConfig:
     walk_grav_jitter_flat: float = 0.0053
     walk_grav_jitter_scale: float = 0.0018
     walk_rough_high: float = 1.6
-    walk_flat_low: float = 0.8
+    walk_flat_low: float = 0.65
 
-    # Roll dual-signal baseline (Stage 1: flat grav_jitter=0.0047, |wy|~4.0 rad/s).
-    roll_grav_jitter_flat: float = 0.0050
-    roll_grav_jitter_scale: float = 0.0025
-    roll_bump_high: float = 1.8
+    # Roll dual-signal baseline (flat periodic peak gj_max=0.0193, max stall=0.16).
+    roll_grav_jitter_flat: float = 0.014
+    roll_grav_jitter_scale: float = 0.004
+    roll_bump_high: float = 2.1
     roll_radius_m: float = 0.1275
-    roll_stall_high: float = 0.45
-    roll_flat_low: float = 0.7
+    roll_stall_high: float = 0.30
+    roll_flat_low: float = 1.0
 
     # Hysteresis confirmation streaks at 50 Hz.
     rough_confirm_steps: int = 8
-    flat_confirm_steps: int = 35
+    flat_confirm_steps: int = 45
 
 
 class ProprioceptiveTerrainDetector:
