@@ -271,34 +271,27 @@ def run_stage4_trial(task_args: dict) -> dict:
                 s2r_ticks += 1
                 raw = _step_policy(pol, history, np.zeros(3, dtype=np.float32), R, gyro, data.qpos[qi], last_target)
                 target = pol.target(raw)
-                if s2r_ticks >= 45 and abs(rolled) >= 1.8 * math.pi and abs(gyro[1]) >= 0.5:
+                if s2r_ticks >= 35 and abs(rolled) >= 0.9 * math.pi and float(gyro[1]) >= 3.5 and abs(float(R[2, 1])) <= math.sin(math.radians(18.0)):
                     cand_cmd = np.array([0.55, 0.0, 0.0], dtype=np.float32)
                     cand = remap(history, pol, policies["roll"], last_target, cand_cmd)
                     if cand is not None:
                         cand[0, 0:3] = gyro
                         cand[0, 3:6] = R.T @ np.array([0.0, 0.0, -1.0], dtype=np.float32)
                         cand[0, 12:24] = data.qpos[qi] - policies["roll"].center
-                        r_raw = np.clip(policies["roll"](cand.reshape(-1)), -1.0, 1.0)
-                        delta = float(np.max(np.abs(policies["roll"].target(r_raw) - last_target)))
-                        valid = RollingHandoff.window(pitch, float(R[2, 1]), float(gyro[1]), delta)
-                        s2r_window_ticks = s2r_window_ticks + 1 if valid else 0
-                        if s2r_window_ticks >= 2 or s2r_ticks >= 200:
-                            startup_history = history.copy()
-                            history = cand
-                            mode = "ROLL"
-                            handoff = RollingHandoff(initial_speed=0.55)
-                            fsm.complete_stand_to_roll()
-                            estimator.reset()
-                            apply_pd(policies["roll"])
-                            switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "STAND_TO_ROLL->ROLL"})
-                    else:
-                        s2r_window_ticks = 0
+                        startup_history = None
+                        history = cand
+                        mode = "ROLL"
+                        handoff = None
+                        fsm.complete_stand_to_roll()
+                        estimator.reset()
+                        apply_pd(policies["roll"])
+                        switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "STAND_TO_ROLL->ROLL"})
         elif mode in ("ROLL", "BRAKE_FOR_STAND"):
             pol = policies["roll"]
             req_vx = 0.55 if mode == "ROLL" else 0.38
             axis = R[:, 1]
             axis_err = math.atan2(-float(axis[0]), float(axis[1]))
-            req_yaw = float(np.clip(-0.35 * axis_err, -0.07, 0.07))
+            req_yaw = float(np.clip(-0.60 * axis_err, -0.07, 0.07))
             if handoff is not None:
                 handoff.tick(RollingHandoff.healthy(float(R[2, 1]), float(gyro[1])), req_vx, req_yaw)
                 applied_cmd = np.array([handoff.vx, 0.0, handoff.yaw], dtype=np.float32)

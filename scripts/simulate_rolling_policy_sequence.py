@@ -423,6 +423,8 @@ def main():
     p.add_argument('--video', action='store_true')
     p.add_argument('--handoff-mode', choices=('smooth', 'controller', 'prescribed'), default='smooth',
                    help='smooth: new staged handoff; controller: legacy direct gate; prescribed: simulation-only direct bypass')
+    p.add_argument('--direct-takeover-time-s', type=float, default=None)
+    p.add_argument('--heading-hold-gain', type=float, default=0.0)
     p.add_argument('--crouch-ramp-s', type=float, default=0.0)
     p.add_argument('--crouch-settle-s', type=float, default=0.15)
     args = p.parse_args()
