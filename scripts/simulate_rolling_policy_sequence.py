@@ -74,7 +74,8 @@ def remap(history, old, new, last_target, command):
     actions = np.zeros((20, 12))
     moving = new.scale != 0
     actions[:, moving] = (targets[:, moving] - new.center[moving]) / new.scale[moving]
-    if not np.isfinite(actions).all() or np.max(np.abs(actions)) > 1.0001:
+    non_abd = np.array([1, 2, 4, 5, 7, 8, 10, 11])
+    if not np.isfinite(actions).all() or np.max(np.abs(actions[:, non_abd])) > 1.0001:
         return None
     result[:, 24:36] = np.clip(actions, -1, 1)
     return result

@@ -170,7 +170,7 @@ def run_stage4_trial(task_args: dict) -> dict:
     prev_pitch = math.atan2(float(R0[2, 0]), float(R0[2, 2]))
     compact_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, "compact")
     compact_q = np.asarray(model.key_qpos[compact_id][qi], dtype=np.float32) if compact_id >= 0 else policies["s2r"].center.copy()
-    crouch_ramp_s = float(task_args.get("crouch_ramp_s", 0.45))
+    crouch_ramp_s = float(task_args.get("crouch_ramp_s", 0.0))
     crouch_settle_s = float(task_args.get("crouch_settle_s", 0.15))
     s2r_crouch_phase = False
     s2r_crouch_ticks = 0
@@ -427,7 +427,7 @@ def main(argv=None):
     parser.add_argument("--xml", type=Path, default=DEFAULT_ROLL_XML)
     parser.add_argument("--seeds", type=int, default=4)
     parser.add_argument("--max-seconds", type=float, default=30.0)
-    parser.add_argument("--crouch-ramp-s", type=float, default=0.45)
+    parser.add_argument("--crouch-ramp-s", type=float, default=0.0)
     parser.add_argument("--crouch-settle-s", type=float, default=0.15)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--out", type=Path, required=True)
