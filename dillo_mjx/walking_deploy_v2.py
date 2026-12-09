@@ -230,6 +230,12 @@ def parse_args(argv=None):
         default=0.0,
         help="enable rough heightfield terrain with given max height in meters (e.g. 0.035)",
     )
+    parser.add_argument(
+        "--collision-model",
+        choices=("cad", "foot-spheres"),
+        default="cad",
+        help="collision geometry for training: cad or foot-spheres (fast rough-terrain training)",
+    )
     parser.add_argument("--allow-existing-output", action="store_true")
     parser.add_argument(
         "--self-collision",
@@ -677,6 +683,7 @@ def _run(args):
     else:
         base.DEPLOY_DR = False
         base.w3.DOMAIN_RANDOMIZE = False
+    base.COLLISION_MODEL = args.collision_model
     if args.terrain_max_height > 0.0:
         if args.terrain_max_height < base.TERRAIN_CONFIG.min_height_m:
             base.TERRAIN_CONFIG = replace(
@@ -1325,6 +1332,7 @@ def _run(args):
         "stage": args.stage,
         "command_stage": args.command_stage,
         "terrain_max_height_m": args.terrain_max_height,
+        "collision_model": args.collision_model,
         "seed": args.seed,
         "values": args.values,
         "episode_length": args.episode_length,

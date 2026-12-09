@@ -7,7 +7,9 @@ tests remain usable on machines without the GPU training stack.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import tempfile
 
 import numpy as np
 
@@ -135,7 +137,51 @@ def make_brax_transition_env_3d(
             self.seed = seed
             self.model_path = model_path_3d(task.geometry)
             self.geometry_parameters = geometry_parameters_3d(task.geometry)
-            self.mj_model = mujoco.MjModel.from_xml_path(str(self.model_path))
+            if task.terrain_max_height_m > 0.0:
+                from dillo_mjx.deploy_terrain import (
+                    RoughTerrainConfig,
+                    inject_heightfield,
+                    reference_terrain_data,
+                    surface_height,
+                )
+
+                self._terrain_config = RoughTerrainConfig(
+                    half_size_m=6.0,
+                    grid_size=121,
+                    min_height_m=task.terrain_max_height_m,
+                    max_height_m=task.terrain_max_height_m,
+                    spawn_radius_m=1.2,
+                    transition_m=0.3,
+                    edge_margin_m=0.5,
+                    seed=seed + 303,
+                )
+                terrain_xml = inject_heightfield(
+                    self.model_path.read_text(encoding="utf-8"),
+                    self._terrain_config,
+                )
+                fd, tmp_xml = tempfile.mkstemp(
+                    prefix=".tmp_trans_terrain_",
+                    suffix=".xml",
+                    dir=str(self.model_path.parent),
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(terrain_xml)
+                    self.mj_model = mujoco.MjModel.from_xml_path(tmp_xml)
+                finally:
+                    try:
+                        os.unlink(tmp_xml)
+                    except FileNotFoundError:
+                        pass
+                samples = reference_terrain_data(self._terrain_config)
+                self.mj_model.hfield_data[:] = samples
+                self._terrain_data = jp.asarray(samples, dtype=jp.float32)
+                self._surface_height_fn = surface_height
+            else:
+                self._terrain_config = None
+                self._terrain_data = None
+                self._surface_height_fn = None
+                self.mj_model = mujoco.MjModel.from_xml_path(str(self.model_path))
             if task.geometry == "rollingquad_2_primitive":
                 active = (self.mj_model.geom_contype != 0) | (self.mj_model.geom_conaffinity != 0)
                 if np.any(active & (self.mj_model.geom_type == mujoco.mjtGeom.mjGEOM_MESH)):
@@ -388,8 +434,16 @@ def make_brax_transition_env_3d(
                 return handoff_ctrl + alpha * (self.stand_ctrl - handoff_ctrl)
             return transition_reference_ctrl_3d(jp, self.stand_ctrl)
 
+        def _ground_height(self, xy):
+            if self._terrain_config is None:
+                return jp.zeros(xy.shape[:-1], dtype=jp.float32)
+            return self._surface_height_fn(
+                jp, xy, self._terrain_data, self._terrain_config
+            )
+
         def _gates(self, data, contacts, kinematics, reference):
             joint_position = data.qpos[self.joint_qpos_indices]
+            root_height_agl = data.qpos[2] - self._ground_height(data.qpos[:2])
             stand_error = jp.sqrt(
                 jp.mean(jp.square(joint_position - self.stand_ctrl))
             )
@@ -406,8 +460,8 @@ def make_brax_transition_env_3d(
                 & (kinematics["angular_speed"] <= task.ready_angular_speed_rad_s)
                 & (kinematics["upright_tilt"] <= task.ready_upright_tilt_rad)
                 & (stand_error <= task.ready_joint_error_rad)
-                & (data.qpos[2] >= task.ready_root_height_min_m)
-                & (data.qpos[2] <= task.ready_root_height_max_m)
+                & (root_height_agl >= task.ready_root_height_min_m)
+                & (root_height_agl <= task.ready_root_height_max_m)
                 & (contacts["foot_count"] >= task.ready_min_foot_contacts)
                 & (contacts["nonfoot_count"] == 0)
                 & jp.all(jp.isfinite(data.qpos))
@@ -445,7 +499,11 @@ def make_brax_transition_env_3d(
             joint_position = data.qpos[self.joint_qpos_indices]
             joint_velocity = data.qvel[self.joint_dof_indices]
             foot_position = data.site_xpos[self.foot_site_ids]
-            foot_height = jp.maximum(foot_position[:, 2], 0.0)
+            foot_height = jp.maximum(
+                foot_position[:, 2] - self._ground_height(foot_position[:, :2]),
+                0.0,
+            )
+            root_height_agl = data.qpos[2] - self._ground_height(data.qpos[:2])
             roll_phase = 2.0 * jp.arctan2(data.qpos[5], data.qpos[3])
             mode_one_hot = jp.eye(4, dtype=jp.float32)[mode]
             progress = self._mode_progress(mode, mode_steps)
@@ -472,7 +530,7 @@ def make_brax_transition_env_3d(
                         (
                             progress,
                             ready_fraction,
-                            data.qpos[2],
+                            root_height_agl,
                             gates["reference_error"],
                             combined_speed,
                             1.0,
@@ -594,14 +652,57 @@ def make_brax_transition_env_3d(
                 ctrl = self.roll_snapshots["ctrl"][index]
                 source_phase_bin = self.roll_snapshots["source_phase_bin"][index]
                 source_cycle = self.roll_snapshots["source_cycle"][index]
+                if (
+                    task.terrain_max_height_m > 0.0
+                    or task.snapshot_speed_scale_min < 1.0
+                    or task.snapshot_tilt_jitter_rad > 0.0
+                ):
+                    pos_key, spd_key, rot_key = jax.random.split(tilt_key, 3)
+                    if task.terrain_max_height_m > 0.0:
+                        xy0 = jax.random.uniform(
+                            pos_key, shape=(2,), minval=-3.5, maxval=3.5
+                        )
+                        qpos = qpos.at[0:2].set(xy0)
+                        qpos = qpos.at[2].add(self._ground_height(xy0) + 0.005)
+                    if task.snapshot_speed_scale_min < 1.0:
+                        spd_scale = jax.random.uniform(
+                            spd_key,
+                            shape=(),
+                            minval=task.snapshot_speed_scale_min,
+                            maxval=1.05,
+                        )
+                        velocity = velocity.at[:6].multiply(spd_scale)
+                    if task.snapshot_tilt_jitter_rad > 0.0:
+                        rxy = jax.random.uniform(
+                            rot_key,
+                            shape=(2,),
+                            minval=-task.snapshot_tilt_jitter_rad,
+                            maxval=task.snapshot_tilt_jitter_rad,
+                        )
+                        half_rx, half_ry = 0.5 * rxy[0], 0.5 * rxy[1]
+                        dw = jp.cos(half_rx) * jp.cos(half_ry)
+                        dx = jp.sin(half_rx) * jp.cos(half_ry)
+                        dy = jp.cos(half_rx) * jp.sin(half_ry)
+                        dz = jp.sin(half_rx) * jp.sin(half_ry)
+                        qw, qx, qy, qz = qpos[3], qpos[4], qpos[5], qpos[6]
+                        q_rot = jp.stack((
+                            dw * qw - dx * qx - dy * qy - dz * qz,
+                            dw * qx + dx * qw + dy * qz - dz * qy,
+                            dw * qy - dx * qz + dy * qw + dz * qx,
+                            dw * qz + dx * qy - dy * qx + dz * qw,
+                        ))
+                        q_rot = q_rot / jp.maximum(jp.linalg.norm(q_rot), 1.0e-8)
+                        qpos = qpos.at[3:7].set(q_rot)
             data = self.base_data.replace(qpos=qpos, qvel=velocity, ctrl=ctrl)
             if self.roll_snapshots is not None:
                 data = data.replace(time=self.roll_snapshots["time_s"][index])
             data = mjx.forward(self.sys, data)
             # Neighborhood perturbations may rotate a CAD mesh into the floor.
-            # Only synthetic states are lifted. Never alter real takeover data
-            # or the exact Walking-start anchor.
-            if not use_roll_snapshots and task.curriculum_stage != "walking_start":
+            # Only synthetic states are lifted (plus rough heightfield spawns
+            # so the torso/shell never starts intersecting a terrain bump).
+            if (not use_roll_snapshots and task.curriculum_stage != "walking_start") or (
+                task.terrain_max_height_m > 0.0
+            ):
                 g1, g2, dist = self._contact_arrays(data)
                 ground = (g1 == self.floor_geom_id) | (g2 == self.floor_geom_id)
                 lift = jp.max(jp.where(ground, jp.maximum(-dist, 0.0), 0.0),
@@ -616,10 +717,26 @@ def make_brax_transition_env_3d(
         def reset_from_snapshot_index(self, rng, index):
             """Deterministic evaluation lane, using the same real-state reset contract."""
             bank = self.roll_snapshots
-            data = self.base_data.replace(qpos=bank["qpos"][index],
+            qpos = bank["qpos"][index]
+            if task.terrain_max_height_m > 0.0:
+                idx_f = index.astype(jp.float32)
+                xy0 = jp.stack((
+                    -3.0 + 6.0 * ((idx_f * 0.6180339887) % 1.0),
+                    -3.0 + 6.0 * ((idx_f * 0.3819660113) % 1.0),
+                ))
+                qpos = qpos.at[0:2].set(xy0)
+                qpos = qpos.at[2].add(self._ground_height(xy0) + 0.005)
+            data = self.base_data.replace(qpos=qpos,
                 qvel=bank["qvel"][index], ctrl=bank["ctrl"][index],
                 time=bank["time_s"][index])
             data = mjx.forward(self.sys, data)
+            if task.terrain_max_height_m > 0.0:
+                g1, g2, dist = self._contact_arrays(data)
+                ground = (g1 == self.floor_geom_id) | (g2 == self.floor_geom_id)
+                lift = jp.max(jp.where(ground, jp.maximum(-dist, 0.0), 0.0),
+                              initial=0.0)
+                data = mjx.forward(self.sys, data.replace(
+                    qpos=data.qpos.at[2].add(lift)))
             return self._initial_state(data, rng,
                 jp.asarray(int(TransitionMode3D.DEPLOY if task.dynamic_roll_to_stand
                                else TransitionMode3D.BRAKE), dtype=jp.int32),
@@ -832,10 +949,11 @@ def make_brax_transition_env_3d(
                 next_mode = jp.asarray(int(TransitionMode3D.DEPLOY), dtype=jp.int32)
                 changed_mode = jp.asarray(False)
             next_mode_steps = jp.where(changed_mode, 0, mode_steps + 1)
+            root_height_agl = data.qpos[2] - self._ground_height(data.qpos[:2])
             next_bad_steps, failed_stabilize = stabilize_failure_update_3d(
                 jp, task, mode=next_mode, mode_steps=next_mode_steps,
                 previous_bad_steps=state.info["stabilize_bad_steps"],
-                root_height=data.qpos[2], joint_error=gates["stand_error"],
+                root_height=root_height_agl, joint_error=gates["stand_error"],
                 tilt=kinematics["upright_tilt"], foot_contacts=contacts["foot_count"],
                 nonfoot_contacts=contacts["nonfoot_count"],
             )
@@ -856,8 +974,8 @@ def make_brax_transition_env_3d(
                 jp.all(jp.isfinite(data.qpos))
                 & jp.all(jp.isfinite(data.qvel))
             )
-            failed_root_height_low = data.qpos[2] < task.failure_root_height_min_m
-            failed_root_height_high = data.qpos[2] > task.failure_root_height_max_m
+            failed_root_height_low = root_height_agl < task.failure_root_height_min_m
+            failed_root_height_high = root_height_agl > task.failure_root_height_max_m
             failed_brake_timeout = (
                 (mode == int(TransitionMode3D.BRAKE))
                 & (mode_steps >= self.brake_timeout_steps)
@@ -960,7 +1078,7 @@ def make_brax_transition_env_3d(
                     "previous_reference_error"
                 ],
                 "upright_tilt": kinematics["upright_tilt"],
-                "root_height_error": data.qpos[2] - self.stand_root_height,
+                "root_height_error": root_height_agl - self.stand_root_height,
                 "support_fraction": contacts["foot_count"] / 4.0,
                 "newly_ready": newly_ready.astype(jp.float32),
                 "action_rate_squared": jp.mean(

@@ -114,6 +114,12 @@ def parse_args(argv=None):
     parser.add_argument("--eval-roll-snapshots", type=Path,
                         help="held-out reference trajectories, required for dynamic snapshot training")
     parser.add_argument("--snapshot-tail-fraction", type=float, default=1.0)
+    parser.add_argument("--terrain-max-height", type=float, default=0.0,
+                        help="rough heightfield max height in meters (0.0 keeps flat floor)")
+    parser.add_argument("--snapshot-speed-scale-min", type=float, default=1.0,
+                        help="minimum velocity multiplier U[min, 1.05] applied to roll snapshots")
+    parser.add_argument("--snapshot-tilt-jitter-rad", type=float, default=0.0,
+                        help="small roll/pitch orientation jitter amplitude in radians on snapshots")
     add_cycle_selection_arguments(parser)
     parser.add_argument("--preset", choices=tuple(PRESETS_TRANSITION_3D), default="smoke")
     parser.add_argument(
@@ -203,8 +209,20 @@ def build_task(args) -> Transition3DConfig:
             roll_snapshots_path=str(args.roll_snapshots.resolve())
             if args.roll_snapshots else None,
             snapshot_tail_fraction=args.snapshot_tail_fraction,
+            terrain_max_height_m=args.terrain_max_height,
+            snapshot_speed_scale_min=args.snapshot_speed_scale_min,
+            snapshot_tilt_jitter_rad=args.snapshot_tilt_jitter_rad,
         )
     )
+    if args.terrain_max_height > 0.0:
+        task = replace(
+            task,
+            ready_upright_tilt_rad=0.30,
+            ready_root_height_min_m=0.115,
+            ready_root_height_max_m=0.213,
+            stabilize_failure_root_height_min_m=0.10,
+            failure_root_height_min_m=0.08,
+        )
     if args.robustness == "deploy_dr":
         task = replace(task, domain_randomization=True, push_acceleration_m_s2=0.0)
     if args.robustness == "mild":

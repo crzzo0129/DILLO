@@ -131,6 +131,9 @@ class Transition3DConfig:
     snapshot_max_turns: float | None = None  # Exclusive upper bound.
     snapshot_roll_direction: int = 1
     snapshot_phase_bins: int = 8
+    terrain_max_height_m: float = 0.0
+    snapshot_speed_scale_min: float = 1.0
+    snapshot_tilt_jitter_rad: float = 0.0
 
     observation_noise_enabled: bool = True
     observation_noise_level: float = 1.0
@@ -374,6 +377,14 @@ def validate_transition_config_3d(config: Transition3DConfig) -> None:
         raise ValueError("snapshot_roll_direction must be +1 or -1")
     if not isinstance(config.snapshot_phase_bins, int) or config.snapshot_phase_bins < 2:
         raise ValueError("snapshot_phase_bins must be an integer >= 2")
+    if not math.isfinite(config.terrain_max_height_m) or config.terrain_max_height_m < 0.0:
+        raise ValueError("terrain_max_height_m must be finite and nonnegative")
+    if (not math.isfinite(config.snapshot_speed_scale_min)
+            or not 0.0 < config.snapshot_speed_scale_min <= 1.0):
+        raise ValueError("snapshot_speed_scale_min must be finite and in (0, 1]")
+    if (not math.isfinite(config.snapshot_tilt_jitter_rad)
+            or config.snapshot_tilt_jitter_rad < 0.0):
+        raise ValueError("snapshot_tilt_jitter_rad must be finite and nonnegative")
     if config.ready_root_height_min_m >= config.ready_root_height_max_m:
         raise ValueError("READY root-height bounds must be ordered")
     if not 1 <= config.ready_min_foot_contacts <= 4:
