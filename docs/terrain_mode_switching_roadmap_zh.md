@@ -54,8 +54,8 @@
 - `[x]` **策略能力同步升级**：完成代码同步（`db37ef0` / `885aa0c` / `60a0ff8`），加入 `Stand→Roll` 仅 capture 后超速惩罚（`0.72 m/s`）、滚动小幅外展转向（`--abduction-action-scale 0.07`）、`collect_cem_startup_data.py` 几何/配置扩展。
 - `[/]` **全向行走 V4 训练**：`scripts/train_ppo_deploy_v4.py --stage mixed`（`dillo` GPU 0–1，`results/deploy_walk_v4_mixed_h100_v1`）。
 - `[/]` **Stand→Roll v2 静态课程训练**：`--static-curriculum`（`slightly_open → crouch → semi_stand → full_stand`，`results/stand_to_roll_convex_v2`，GPU 2）。
-- `[/]` **持续滚动 DR-PPO 训练**：凸包模型 + `0.35–0.75 m/s` + `±0.12 rad/s` + 小幅外展（`results/rolling_convex_v6_dr_ppo`，GPU 3）。
-- `[ ]` **Roll→Stand `deploy_dr` 训练**：基于新版凸包低速持续滚动（`0.35–0.55 m/s`）采样滚动快照，训练 `scripts/train_mjx_3d_transition_ppo.py`。
+- `[x]` **持续滚动 DR-PPO 训练（`rolling_convex_v6_dr_ppo`）**：已完成 `32.11M` 步并导出 `student_rtneural.json`（CPU 平地闭环 100% 存活、均速 `0.507 m/s`；DR 评估最终 `66.4%` 成功 / `0.0%` 失败；固定集最佳为 `step=0` `85.9%` 成功，32M 步受小幅外展初始横向飘移影响固定集 `75.0%`）。
+- `[/]` **Roll→Stand `deploy_dr` 训练**：已采完 `rollingquad_2_abd10_convex + cg12_dt2` `[80°, 100°]` 交接库（训练 40 条 / 评估 20 条），并在 `dillo` GPU 3 启动 `brake_full` (`guided_hold_robust`, `16M` 步，`results/roll_to_stand_convex_v1`)。
 - `[ ]` **平地四策略串联全流程验证**：用 `scripts/simulate_rolling_policy_sequence.py` 跑通 `Stand → Stand→Roll → 巡航滚动/转向 → 减速至 ~0.40 m/s → Roll→Stand → Walk`，确认交接成功率与动作接口（`36×20` 观测 / 12 维动作）完全对齐。
 
 **Stage 0 验收门槛**：平地全链条切换成功率 ≥ 90%；滚动可稳定减速到 `≤ 0.45 m/s` 且支持左/右可控转向；全向行走站立/前进/后退/侧移/原地转向均稳定不倒。
@@ -70,13 +70,17 @@
 > - 先利用本地 CPU / `dillo` 的 192 vCPU（不抢占 GPU 0–3 上正在跑的 3 个训练任务）搭建并单元测试统一起伏/坡道评估基准与 `36×20` 本体特征记录器；
 > - 先用已有基线权重（如 `rolling_decel_v5_dagger` 及 Stage 0 训练过程中保存的中间 checkpoint）做首轮物理边界与特征可分性预扫频，待 Stage 0 最终策略产出于后再复跑一遍标定精确阈值。
 
-- `[ ]` **搭建统一起伏测试场基准**：复用并扩展 `dillo_mjx/deploy_terrain.py`（二维随机粗糙高度场）与 `dillo_mjx/terrain_3d.py`（平地→斜坡→平地），构建可配置「平地区 / 缓起伏区 / 颠簸坎区 / 小坡道区」的标准化评估地图。
-- `[ ]` **双模态地形边界扫描（Parameter Sweep）**：
-  - 分别用 Stage 0 得到的 `Walk` 与 `Roll` 策略，在峰谷起伏 `0 / 5 / 10 / 20 / 30 / 40 mm`、不同空间波长（如 `0.2 m / 0.5 m / 1.0 m`）下进行闭环滚动与行走扫频测试。
-  - 统一记录：失败率（倾覆/卡死/侧偏）、速度跟踪 MAE、转向漂移、单米能耗/力矩平方积分，以及对应的 IMU 角速度谱、投影重力抖动与关节跟踪误差分布。
-- `[ ]` **建立「可滚性边界表」与可分性检查**：
-  - 明确划定 **滚动优势区**（平坦/微起伏）、**过渡灰区**（二者均可，带迟滞避免震荡）、**必须行走区**（大起伏/短波凸起）。
-  - 检查纯 `36×20` 本体特征在灰区与边界两侧的分布重叠度；若重叠过大，直接调整特征窗长或补充可观测信号定义。
+- `[x]` **搭建统一起伏测试场基准**：已实现并验证 [benchmark_terrain_boundary.py](file:///c:/Users/12481/Desktop/OH-WorkSpace/DILLO_curlrobot/DILLO/scripts/benchmark_terrain_boundary.py)（含 `rough` `0–40 mm`、`k=1/4` 平滑阶与 `slope` `3°/6°/10°` 连续坡道，`cg12_dt2` 50 Hz 闭环 + 纯 `36×20` 特征 ROC-AUC 计算；单元测试 `tests/test_terrain_boundary.py` 3/3 通过）。
+- `[x]` **首轮双模态地形边界预扫频（CPU 112 回合）**：已基于既有部署行走策略（`deploy_exports/000176168960/rollingquad_2_deploy_000176168960.json`）与本轮凸包滚动策略（`results/rolling_convex_v6_dr_ppo/student_rtneural.json`）跑完首轮扫频，产出 `results/stage1_terrain_boundary_v1/boundary_summary.md`：
+  - **平地/微起伏区（`0–10 mm`）— 滚动绝对优势区**：滚动均速 `0.507 → 0.499 m/s`、能耗 `2.23 → 2.54 τ²/m`；行走均速 `0.368 → 0.367 m/s`、能耗 `5.16 → 5.18 τ²/m`（滚动快 ~36%，能耗约减半）。
+  - **过渡灰区（`20 mm`）**：滚动均速降至 `0.446 m/s`（`k=1`）、能耗升至 `3.41 τ²/m`，且横向重力抖动 `gravity_jitter` 翻倍（`0.0047 → 0.0099`）。
+  - **必须行走区（`≥30 mm` 颠簸或 `≥3°` 上坡）**：
+    - `rough 30 mm (k=1)` 时滚动均速跌至 `0.192 m/s`、能耗飙升至 `20.89 τ²/m`（9.4×），`40 mm` 彻底卡滞到 `0.112 m/s`；
+    - `slope 3° / 6° / 10°` 上坡时滚动均速分别为 `0.070 / 0.001 / 0.000 m/s`（6° 以上完全爬不动），而行走全程 `100%` 存活（`0.308 / 0.253 / 0.182 m/s`）。
+- `[x]` **可滚性边界表与本体可分性验证（关键发现）**：
+  - **行走态**：`gyro_hf_rms`、`gravity_jitter`、`joint_track_res` 在 `0 mm vs ≥10/20/30 mm` 上均达到 **`ROC-AUC = 1.000`**。
+  - **滚动态**：发现单调抖动指标在卡死后会下降（`30–40 mm` 卡住不动时 `gyro_hf_rms` 反降至 `0.053`，导致正向 AUC < 0.5）；因此滚动态检测必须拆成**双信号**——轻中度颠簸期看 `gravity_jitter` / `joint_track_res`（`10–20 mm` AUC `0.793 / 0.762`），大坎/上坡卡滞期看 **滚转角速度/前进速度掉速残差**（反向完全可分）。
+- `[ ]` **Stage 0 最终策略复跑标定**：待本轮全向行走/起滚/起立收敛后，用新版策略复跑一遍更新最终边界阈值。
 
 **Stage 1 验收门槛**：产出量化的《DILLO 起伏地形物理边界报告》；确认存在清晰的“低起伏滚动更省力更快、高起伏滚动失稳而行走通过”的交叉边界，且边界两侧在本体时序上可分（AUC ≥ 0.85 或清晰阈值分离）。
 
@@ -162,10 +166,11 @@
 | 日期 | 阶段 | 状态 | 实验/产物标识 | 关键参数与备注 | 当前结论 |
 |---|---|---|---|---|---|
 | 2026-12-09 | Stage 0 | `[x]` | `rollingquad_2_abd10_convex` + `cg12_dt2` (`db37ef0`) | 9 凸包 2,048 顶点，0.90 mm RMSE，35,287 env/s | 验证通过，作为后续地形仿真基础模型 |
-| 2026-12-09 | Stage 0 | `[/]` | `results/deploy_walk_v4_mixed_h100_v1` | `dillo` GPU 0–1 (PID 1050883)，`--stage mixed`，150M 步 | 已到 22.28M 步，固定评估 100% 存活，训练中 |
-| 2026-12-09 | Stage 0 | `[/]` | `results/stand_to_roll_convex_v2` | `dillo` GPU 2 (PID 1266586/1302380)，静态课程 `lr=3e-6`，`post_capture_speed_limit=0.72` | `bc` 与 `eval_bc_compact` 100% 通过，已进 `slightly_open` |
-| 2026-12-09 | Stage 0 | `[/]` | `results/rolling_convex_v6_dr_ppo` | `dillo` GPU 3 (PID 1160444)，`abduction_action_scale=0.07`，`0.35–0.75 m/s` | 快照池与 handoff 加载通过，已推进至 2.29M 步 |
-| 2026-12-09 | Stage 1 | `[ ]` | 起伏地形边界扫描与本体特征记录基准（待建） | 可先在 CPU 侧与 Stage 0 并行搭建测试场并用既有/中间 checkpoint 预扫频 | 待启动（不占用 GPU 训练资源） |
+| 2026-12-09 | Stage 0 | `[?]` | `results/deploy_walk_v4_mixed_h100_v1` | `dillo` GPU 0–1 (PID 1050883)，`--stage mixed`，150M 步 | 已到 111.4M 步，100% 存活但 `vx≈0.001 m/s`（陷入站立不动局部最优，需评估是否换用单向/调整 stand 比例） |
+| 2026-12-09 | Stage 0 | `[/]` | `results/stand_to_roll_convex_v2` | `dillo` GPU 2 (PID 1266586/1672938)，静态课程 `lr=3e-6`，`post_capture_speed_limit=0.72` | 当前在 `semi_stand` 52.4%（35.4k SPS），`crouch`/`semi_stand` capture 率仍偏低（0.26 / 0.0）待观察 |
+| 2026-12-09 | Stage 0 | `[x]` | `results/rolling_convex_v6_dr_ppo` | `student_rtneural.json`（32.11M 步完成），`abduction_action_scale=0.07` | 已完成；CPU 平地 100% 存活、0.507 m/s |
+| 2026-12-09 | Stage 0 | `[/]` | `results/roll_to_stand_convex_v1` | `dillo` GPU 3 (PID 1795145)，`brake_full`，`guided_hold_robust`，`deploy_dr` | 已完成参考库采样并启动 16M 步训练 |
+| 2026-12-09 | Stage 1 | `[x]` | `results/stage1_terrain_boundary_v1` | CPU 112 回合双模态扫频（`rough 0–40 mm` + `slope 3–10°`） | 已标定边界：`0–10mm` 滚优、`20mm` 灰区、`≥30mm` 或 `≥3°` 上坡必须走；行走本体特征 AUC=1.000，滚动需“抖动+掉速”双信号 |
 
 ### 5.2 路线变更日志（Changelog）
 
@@ -173,3 +178,4 @@
 |---|---|---|---|
 | `v0.1` (2026-12-09) | 初版直接将 Stage 0 的 `Stand→Roll` 跑在 `rolling_orbit`（`lr=2e-5`） | 改用 `--static-curriculum`（采集 `startup_bc` + `lr=3e-6`） | `stand_to_roll_convex_v1` 在 `rolling_orbit` 655k 步因 `KL=9.073` 中止，切换为已验证的静态课程路线后 `bc` 与 `compact` 闭环一次通过 |
 | `v0.2` (2026-12-09) | 原计划先串行完成 Stage 0 全链条再去搭建和标定 Stage 1 | Stage 0 未完成项（训练收敛、`Roll→Stand`、平地串联）与 Stage 1 改为**并行推进** | `dillo` GPU 0–3 正满载运行，可同步在 CPU 侧先搭好起伏测试场并用既有/中间权重做首轮边界与特征可分性预检，缩短研发周期 |
+| `v0.3` (2026-12-09) | Stage 3 滚动态检测设想仅依赖高频抖动类指标（如 `gyro_hf_rms`） | 滚动态改为**「轻颠簸 `gravity_jitter` + 遇坎/上坡掉速残差」双信号联合判定** | Stage 1 实测滚动在 `30–40 mm` 及 `≥3°` 坡度卡滞后 `gyro_hf_rms` 不升反降（`0.144 → 0.053`），仅看抖动会把大坎漏检为“平稳”，必须加上速度/角速度掉速判据 |
