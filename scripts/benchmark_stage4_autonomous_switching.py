@@ -181,7 +181,7 @@ def run_stage4_trial(task_args: dict) -> dict:
     cem_ctrl = None
     planar_ai = None
     abd_ai = None
-    if s2r_mode == "cem_crouch":
+    if strategy == "auto_switch" or s2r_mode == "cem_crouch":
         cem_ctrl = load_cem_reference(Path(task_args["cem_controller"]))
         cem_bridge.activate_planar_geometry(cem_bridge.PUPPER_ORIGINAL_SHELL_60_PARAMETERS)
         planar_ai = np.asarray([model.actuator(n + "_servo").id for n in cem_bridge.JOINT_NAMES_3D], dtype=int)
@@ -198,6 +198,10 @@ def run_stage4_trial(task_args: dict) -> dict:
     r2s_stall_s = 0.0
     r2s_stable_s = 0.0
     r2s_active_s = 0.0
+    r2s_retries = 0
+    r2s_use_cem = False
+    r2s_curl_ticks = 0
+    r2s_curl_start_q = compact_q.copy()
 
     for tick in range(max_ticks):
         R = data.xmat[torso].reshape(3, 3)
@@ -263,6 +267,10 @@ def run_stage4_trial(task_args: dict) -> dict:
                     r2s_stall_s = 0.0
                     r2s_stable_s = 0.0
                     r2s_active_s = 0.0
+                    r2s_retries = 0
+                    r2s_use_cem = False
+                    r2s_curl_ticks = 0
+                    r2s_curl_start_q = np.asarray(data.qpos[qi], dtype=np.float32)
                     switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "BRAKE->ROLL_TO_STAND_ARMED"})
 
         # Execute active controller
@@ -370,19 +378,48 @@ def run_stage4_trial(task_args: dict) -> dict:
         elif mode == "ROLL_TO_STAND":
             if r2s_armed and not r2s_active:
                 r2s_wait_s += CONTROL_DT_S
-                r2s_stall_s = r2s_stall_s + CONTROL_DT_S if abs(float(gyro[1])) < 0.8 else 0.0
-                in_pitch_window = abs(wrap(pitch - math.pi / 2.0)) <= math.radians(12.0) and float(gyro[1]) >= 2.0
-                upright_fallback = r2s_wait_s >= 0.75 and abs(pitch) <= math.radians(115.0) and abs(float(gyro[1])) < 2.0
-                if in_pitch_window or upright_fallback or r2s_stall_s >= 0.35 or r2s_wait_s >= 1.20:
+                r2s_stall_s = r2s_stall_s + CONTROL_DT_S if abs(float(gyro[1])) < 1.2 else 0.0
+                in_pitch_window = abs(wrap(pitch - math.pi / 2.0)) <= math.radians(8.0) and float(gyro[1]) >= 2.8
+                near_upright = abs(pitch) <= math.radians(45.0) and abs(float(gyro[1])) <= 3.0
+                if (not r2s_use_cem) and (r2s_stall_s >= 0.25 or r2s_wait_s >= 0.70) and not (in_pitch_window or near_upright):
+                    r2s_use_cem = True
+                    r2s_curl_ticks = 0
+                    r2s_curl_start_q = np.asarray(data.qpos[qi], dtype=np.float32)
+                    cem_phase = 0.0
+                    cem_rolling_ph = 0.0
+                    apply_pd(policies["roll"])
+                if in_pitch_window or near_upright:
                     r2s_active = True
                     history = cold_history()
                     history[0, 24:36] = effective_action(policies["r2s"], last_target)
                     apply_pd(policies["r2s"])
+                    r2s_active_s = 0.0
+                    r2s_stable_s = 0.0
                     switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "ROLL_TO_STAND_TRIGGERED"})
+                elif r2s_wait_s >= 4.0:
+                    failed = True
+                    fail_reason = "r2s_failed"
+                    break
             if not r2s_active:
                 pol = policies["roll"]
-                raw = _step_policy(pol, history, np.array([0.50, 0.0, 0.0], dtype=np.float32), R, gyro, data.qpos[qi], last_target)
-                target = np.clip(pol.target(raw), last_target - 0.12, last_target + 0.12)
+                if not r2s_use_cem:
+                    axis = R[:, 1]
+                    axis_err = math.atan2(-float(axis[0]), float(axis[1]))
+                    req_yaw = float(np.clip(-0.60 * axis_err, -0.07, 0.07))
+                    raw = _step_policy(pol, history, np.array([0.55, 0.0, req_yaw], dtype=np.float32), R, gyro, data.qpos[qi], last_target)
+                    target = np.clip(pol.target(raw), last_target - 0.12, last_target + 0.12)
+                else:
+                    r2s_curl_ticks += 1
+                    if r2s_curl_ticks <= 12:
+                        u = min(1.0, r2s_curl_ticks / 12.0)
+                        target = (1.0 - u) * r2s_curl_start_q + u * compact_q
+                    else:
+                        cem_phase = float(cem_bridge.advance_oscillator(np, cem_rolling_ph, cem_phase, CONTROL_DT_S, cem_ctrl, rate_scale=1.0))
+                        planar = cem_bridge.planar_cem_target(cem_phase, cem_ctrl, apply_foot_gap_projection=True)
+                        cmd_full = data.ctrl.copy()
+                        cmd_full[planar_ai] = cem_bridge.map_planar_to_curl_3d_targets(planar)
+                        cmd_full[abd_ai] = np.deg2rad([-10.0, -10.0, 10.0, 10.0])
+                        target = cmd_full[ai].astype(np.float32)
             else:
                 pol = policies["r2s"]
                 r2s_active_s += CONTROL_DT_S
@@ -394,7 +431,7 @@ def run_stage4_trial(task_args: dict) -> dict:
                 tilt = math.acos(float(np.clip(R[2, 2], -1.0, 1.0)))
                 stable = tilt < 0.35 and float(np.max(np.abs(data.qvel[vi]))) <= 0.80 and float(np.max(np.abs(gyro))) <= 0.80
                 r2s_stable_s = r2s_stable_s + CONTROL_DT_S if stable else 0.0
-                if (r2s_stable_s >= 0.25 and tilt < 0.40) or (r2s_active_s >= 3.2 and tilt < 0.70):
+                if (r2s_stable_s >= 0.25 and tilt < 0.40) or (r2s_active_s >= 2.8 and tilt < 0.60):
                     mode = "WALK"
                     history = cold_history()
                     history[:, 24:36] = effective_action(policies["walk"], last_target)
@@ -402,7 +439,21 @@ def run_stage4_trial(task_args: dict) -> dict:
                     estimator.reset()
                     apply_pd(policies["walk"])
                     switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "ROLL_TO_STAND->WALK"})
-                elif r2s_active_s >= 3.8:
+                elif r2s_active_s >= 1.2 and tilt > math.radians(95.0) and r2s_retries < 2:
+                    r2s_retries += 1
+                    r2s_active = False
+                    r2s_use_cem = True
+                    r2s_curl_ticks = 0
+                    r2s_curl_start_q = np.asarray(data.qpos[qi], dtype=np.float32)
+                    r2s_wait_s = 0.0
+                    r2s_stall_s = 0.0
+                    r2s_active_s = 0.0
+                    r2s_stable_s = 0.0
+                    cem_phase = 0.0
+                    cem_rolling_ph = 0.0
+                    apply_pd(policies["roll"])
+                    switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "ROLL_TO_STAND->SELF_RIGHT_RETRY"})
+                elif r2s_active_s >= 3.5:
                     failed = True
                     fail_reason = "r2s_failed"
                     break
