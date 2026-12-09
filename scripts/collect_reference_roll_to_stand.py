@@ -17,10 +17,12 @@ from dillo.model_3d import JOINT_NAMES_3D
 from dillo.parameters import PUPPER_ORIGINAL_SHELL_60_PARAMETERS
 from dillo_mjx.cem_reference import advance_oscillator, load_cem_reference
 from dillo_mjx.config_transition_3d import (
+    TRANSITION_GEOMETRY_NAMES_3D,
+    TRANSITION_PHYSICS_PROFILE_NAMES_3D,
     Transition3DConfig, transition_curriculum_config_3d,
     transition_physics_profile_3d,
 )
-from dillo_mjx.environment_3d import model_path_3d
+from dillo_mjx.environment_3d import disable_rollingquad_self_collision_3d, model_path_3d
 from dillo_mjx.transition_initialization_3d import save_roll_snapshots_3d
 from scripts.evaluate_3d_symmetric_cem_reference import activate_planar_geometry
 from scripts.run_handcrafted_roll_to_stand import MODEL, REFERENCE, near_target
@@ -95,7 +97,9 @@ def _collect_handoff(model, reference, *, minimum_turns, target_pitch_deg=90.0,
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, default=REFERENCE)
-    parser.add_argument("--xml", type=Path, default=MODEL)
+    parser.add_argument("--geometry", choices=TRANSITION_GEOMETRY_NAMES_3D, default=GEOMETRY)
+    parser.add_argument("--physics-profile", choices=TRANSITION_PHYSICS_PROFILE_NAMES_3D, default="accurate")
+    parser.add_argument("--xml", type=Path, default=None)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--samples", type=int, default=8, help="cycles per target pitch")
     parser.add_argument("--pitch-targets-deg", type=float, nargs="+", default=[90.0],
@@ -113,18 +117,19 @@ def main(argv=None):
         parser.error("samples and first-turn must be positive")
     if args.out.suffix != ".npz" or args.out.exists() or summary_path.exists():
         parser.error("--out must be a new .npz bank and summary path")
-    if args.xml.resolve() != model_path_3d(GEOMETRY).resolve():
-        parser.error("--xml must remain the abd10 no-self-collision model")
+    xml_path = args.xml.resolve() if args.xml is not None else model_path_3d(args.geometry).resolve()
+    if xml_path != model_path_3d(args.geometry).resolve():
+        parser.error(f"--xml must match the selected geometry {args.geometry}")
 
     activate_planar_geometry(PUPPER_ORIGINAL_SHELL_60_PARAMETERS)
-    model = mujoco.MjModel.from_xml_path(str(args.xml.resolve()))
+    model = mujoco.MjModel.from_xml_path(str(xml_path))
     reference = load_cem_reference(args.reference)
     task = transition_physics_profile_3d(
-        "accurate",
+        args.physics_profile,
         transition_curriculum_config_3d(
             "brake_full",
             Transition3DConfig(
-                geometry=GEOMETRY, dynamic_roll_to_stand=True,
+                geometry=args.geometry, dynamic_roll_to_stand=True,
                 handcrafted_reference_residual=not window_bank,
                 stand_abduction_zero=True, physics_timestep=0.001,
                 ready_hold_s=1.0, episode_length=500,
@@ -134,6 +139,16 @@ def main(argv=None):
             ),
         ),
     )
+    model.opt.timestep = task.physics_timestep
+    model.opt.iterations = task.solver_iterations
+    model.opt.ls_iterations = task.solver_ls_iterations
+    model.opt.solver = getattr(mujoco.mjtSolver, f"mjSOL_{task.solver_name.upper()}")
+    model.opt.integrator = getattr(mujoco.mjtIntegrator, f"mjINT_{task.integrator_name.upper()}")
+    model.opt.cone = getattr(mujoco.mjtCone, f"mjCONE_{task.cone_name.upper()}")
+    model.opt.jacobian = getattr(mujoco.mjtJacobian, f"mjJAC_{task.jacobian_name.upper()}")
+    if task.disable_root_damping:
+        model.dof_damping[:6] = 0.0
+    disable_rollingquad_self_collision_3d(model)
     rows = []
     for offset in range(args.samples):
         for target in sorted(args.pitch_targets_deg):
@@ -166,7 +181,7 @@ def main(argv=None):
         "source_kind": ("roll_to_stand_phase_window_reference" if window_bank else
                         "handcrafted_roll_to_stand_90_reference"),
         "status": "ok", "reference_path": str(args.reference.resolve()),
-        "reference_sha256": digest, "model": str(args.xml.resolve()),
+        "reference_sha256": digest, "model": str(xml_path),
         "mesh_used": True, "trigger_pitch_deg": None if window_bank else 90.0,
         "deploy_duration_s": None if window_bank else 0.15, "stand_abduction_deg": [0.0] * 4,
         "seed": args.seed, "first_turn": args.first_turn,
