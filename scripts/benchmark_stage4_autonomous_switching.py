@@ -69,7 +69,7 @@ def build_composite_track(track_name: str, seed: int) -> tuple[np.ndarray, float
     else:
         raise ValueError(f"Unknown track_name: {track_name!r}")
 
-    z_m = norm * gate * edge * 0.030
+    z_m = norm * gate * edge * (0.035 if track_name == "walk_first" else 0.038)
     max_z = max(float(np.max(z_m)), 0.01)
     return (z_m / max_z).astype(np.float32).reshape(-1), max_z
 
@@ -174,6 +174,7 @@ def run_stage4_trial(task_args: dict) -> dict:
     r2s_armed = False
     r2s_active = False
     r2s_wait_s = 0.0
+    r2s_stall_s = 0.0
     r2s_stable_s = 0.0
     r2s_active_s = 0.0
 
@@ -219,6 +220,7 @@ def run_stage4_trial(task_args: dict) -> dict:
                     r2s_armed = True
                     r2s_active = False
                     r2s_wait_s = 0.0
+                    r2s_stall_s = 0.0
                     r2s_stable_s = 0.0
                     r2s_active_s = 0.0
                     switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "BRAKE->ROLL_TO_STAND_ARMED"})
@@ -284,8 +286,9 @@ def run_stage4_trial(task_args: dict) -> dict:
         elif mode == "ROLL_TO_STAND":
             if r2s_armed and not r2s_active:
                 r2s_wait_s += CONTROL_DT_S
-                in_pitch_window = abs(wrap(pitch - math.pi / 2.0)) <= math.radians(8.0)
-                if in_pitch_window or abs(gyro[1]) < 1.8 or r2s_wait_s >= 0.70:
+                r2s_stall_s = r2s_stall_s + CONTROL_DT_S if abs(float(gyro[1])) < 0.8 else 0.0
+                in_pitch_window = abs(wrap(pitch - math.pi / 2.0)) <= math.radians(5.0) and float(gyro[1]) >= 1.5
+                if in_pitch_window or r2s_stall_s >= 0.40 or r2s_wait_s >= 1.50:
                     r2s_active = True
                     history = cold_history()
                     history[0, 24:36] = effective_action(policies["r2s"], last_target)
@@ -306,7 +309,7 @@ def run_stage4_trial(task_args: dict) -> dict:
                 tilt = math.acos(float(np.clip(R[2, 2], -1.0, 1.0)))
                 stable = tilt < 0.35 and float(np.max(np.abs(data.qvel[vi]))) <= 0.80 and float(np.max(np.abs(gyro))) <= 0.80
                 r2s_stable_s = r2s_stable_s + CONTROL_DT_S if stable else 0.0
-                if r2s_stable_s >= 0.25 or r2s_active_s >= 2.2:
+                if (r2s_stable_s >= 0.25 and tilt < 0.35) or (r2s_active_s >= 2.2 and tilt < 0.45):
                     mode = "WALK"
                     history = cold_history()
                     history[:, 24:36] = effective_action(policies["walk"], last_target)
@@ -314,6 +317,10 @@ def run_stage4_trial(task_args: dict) -> dict:
                     estimator.reset()
                     apply_pd(policies["walk"])
                     switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "ROLL_TO_STAND->WALK"})
+                elif r2s_active_s >= 2.5:
+                    failed = True
+                    fail_reason = "r2s_failed"
+                    break
 
         history = np.roll(history, 1, axis=0)
         history[0, 24:36] = effective_action(pol, target)
