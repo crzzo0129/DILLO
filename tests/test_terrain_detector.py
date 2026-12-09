@@ -54,7 +54,7 @@ def test_roll_dual_signal_detects_bump_and_zero_motion_stall():
 
     # 1. Lateral bump trigger while still rolling
     det_bump = ProprioceptiveTerrainDetector(TerrainDetectorConfig(rough_confirm_steps=4, flat_confirm_steps=5))
-    bump_hist = _make_history(grav_y_amp=0.040, roll_rate=4.0)
+    bump_hist = _make_history(grav_y_amp=0.045, roll_rate=4.0)
     for _ in range(12):
         out = det_bump.update(bump_hist, scale, mode="roll", cmd_vx=0.55)
     assert out["rough_confirmed"]

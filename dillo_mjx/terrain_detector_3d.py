@@ -19,19 +19,19 @@ class TerrainDetectorConfig:
     walk_grav_jitter_flat: float = 0.0053
     walk_grav_jitter_scale: float = 0.0018
     walk_rough_high: float = 1.6
-    walk_flat_low: float = 0.65
+    walk_flat_low: float = 0.72
 
     # Roll dual-signal baseline (flat periodic peak gj_max=0.0193, max stall=0.16).
     roll_grav_jitter_flat: float = 0.014
     roll_grav_jitter_scale: float = 0.004
-    roll_bump_high: float = 2.1
+    roll_bump_high: float = 2.6
     roll_radius_m: float = 0.1275
     roll_stall_high: float = 0.30
     roll_flat_low: float = 1.0
 
     # Hysteresis confirmation streaks at 50 Hz.
     rough_confirm_steps: int = 8
-    flat_confirm_steps: int = 45
+    flat_confirm_steps: int = 30
 
 
 class ProprioceptiveTerrainDetector:

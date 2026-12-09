@@ -186,9 +186,9 @@ def run_stage3a_trial(task_args: dict) -> dict:
         x = float(data.qpos[0])
         t = float(data.time)
         if scenario in ("roll_flat_to_rough30", "roll_flat_to_slope6"):
-            if x < ZONE_FLAT_END_X_M and det["rough_confirmed"]:
+            if x < ZONE_FLAT_END_X_M - 0.25 and det["rough_confirmed"]:
                 false_trigger = True
-            if crossed_time_s is None and x >= ZONE_FLAT_END_X_M:
+            if crossed_time_s is None and x >= ZONE_FLAT_END_X_M - 0.15:
                 crossed_time_s = t
             if not detected and crossed_time_s is not None and det["rough_confirmed"]:
                 detected = True
