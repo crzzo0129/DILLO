@@ -46,7 +46,10 @@ def validate_contract(config, training, dense):
     args, task = training["args"], training["task"]
     if not args.get("command_conditioned") or not args.get("rolling_snapshots"):
         raise ValueError("This exporter requires command-conditioned rolling snapshot training")
-    if task.get("geometry") != "rollingquad_2_abd10_no_self_collision":
+    if task.get("geometry") not in (
+        "rollingquad_2_abd10_no_self_collision",
+        "rollingquad_2_abd10_convex",
+    ):
         raise ValueError("Unexpected geometry; review the hardware contract before exporting")
     dt = float(task["physics_timestep"]) * int(task["action_repeat"])
     if not math.isclose(dt, 0.02, abs_tol=1e-9):

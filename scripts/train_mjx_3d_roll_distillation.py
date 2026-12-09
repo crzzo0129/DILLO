@@ -24,7 +24,11 @@ import time
 import numpy as np
 
 from dillo_mjx.cem_reference import load_cem_reference
-from dillo_mjx.config_3d import Rolling3DConfig, physics_profile_3d
+from dillo_mjx.config_3d import (
+    PHYSICS_PROFILE_NAMES_3D,
+    Rolling3DConfig,
+    physics_profile_3d,
+)
 from dillo_mjx.deployment_rolling_3d import (
     CONTROLLER_JOINT_NAMES_3D,
     HARDWARE_CONTROLLER_JOINT_NAMES_3D,
@@ -198,6 +202,12 @@ def parse_args(argv=None):
         choices=ROLLINGQUAD_GEOMETRIES_3D,
         default="rollingquad_2_abd10_no_self_collision",
         help="collision geometry used by both the teacher and Student rollout",
+    )
+    parser.add_argument(
+        "--physics-profile",
+        choices=PHYSICS_PROFILE_NAMES_3D,
+        default="cg20",
+        help="physics solver and timestep profile (default: cg20)",
     )
     parser.add_argument(
         "--eval-only", action="store_true",
@@ -559,12 +569,17 @@ def _task(
     explicit_phase_observation=True,
     args=None,
 ):
+    profile_name = getattr(args, "physics_profile", None) or "cg20"
     task = physics_profile_3d(
-        "cg20",
+        profile_name,
         Rolling3DConfig(
             geometry=geometry,
             self_collision_enabled=(
-                geometry != "rollingquad_2_abd10_no_self_collision"
+                geometry
+                not in (
+                    "rollingquad_2_abd10_no_self_collision",
+                    "rollingquad_2_abd10_convex",
+                )
             ),
             episode_length=episode_length,
             reset_joint_noise_rad=0.005,

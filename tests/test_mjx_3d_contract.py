@@ -21,6 +21,7 @@ from dillo_mjx.environment_3d import (
     PUPPER_OPEN60_CEM_CONTROLLER,
     ROLLINGQUAD_2_CEM_CONTROLLER,
     ROLLINGQUAD_2_ABD10_HIGH_SPEED_CEM_CONTROLLER,
+    ROLLINGQUAD_2_ABD10_CONVEX_MODEL_PATH_3D,
     ROLLINGQUAD_2_ABD10_MODEL_PATH_3D,
     ROLLINGQUAD_2_MODEL_PATH_3D,
     ROLLINGQUAD_2_PRIMITIVE_ABD10_MODEL_PATH_3D,
@@ -46,6 +47,7 @@ from dillo_mjx.environment_3d import (
     rolling_target_ctrl_3d,
     geometry_parameters_3d,
     cem_controller_path_3d,
+    configure_floor_contact_friction_3d,
     configure_pupper_shell_collisions_3d,
     disable_rollingquad_self_collision_3d,
     model_path_3d,
@@ -81,6 +83,8 @@ class MJX3DContractTest(unittest.TestCase):
                 "rollingquad_2_simple_convex",
                 "rollingquad_2_primitive",
                 "rollingquad_2_abd10",
+                "rollingquad_2_abd10_no_self_collision",
+                "rollingquad_2_abd10_convex",
                 "rollingquad_2_primitive_abd10",
             ),
         )
@@ -1169,6 +1173,66 @@ class MJX3DContractTest(unittest.TestCase):
             clipped,
             np.asarray((0.5, 0.5, -0.5, -0.5, 0.5, -0.5, -0.5, 0.5)),
         )
+
+    def test_rollingquad_abd10_convex_separates_visual_and_colliders(self) -> None:
+        self.assertTrue(ROLLINGQUAD_2_ABD10_CONVEX_MODEL_PATH_3D.exists())
+        self.assertEqual(
+            model_path_3d("rollingquad_2_abd10_convex"),
+            ROLLINGQUAD_2_ABD10_CONVEX_MODEL_PATH_3D,
+        )
+        self.assertEqual(
+            cem_controller_path_3d("rollingquad_2_abd10_convex"),
+            ROLLINGQUAD_2_ABD10_HIGH_SPEED_CEM_CONTROLLER,
+        )
+
+        model = mujoco.MjModel.from_xml_path(
+            str(ROLLINGQUAD_2_ABD10_CONVEX_MODEL_PATH_3D)
+        )
+        validate_rolling_morphology_3d(model, "rollingquad_2_abd10_convex")
+
+        colliders = []
+        visuals = []
+        for geom_id in range(model.ngeom):
+            if int(model.geom_bodyid[geom_id]) == 0:
+                continue
+            name = model.geom(geom_id).name
+            mask = (
+                int(model.geom_contype[geom_id]),
+                int(model.geom_conaffinity[geom_id]),
+            )
+            if mask == (0, 1):
+                colliders.append(name)
+            elif mask == (0, 0):
+                visuals.append(name)
+            else:
+                self.fail(f"Unexpected mask {mask} on {name}")
+
+        self.assertEqual(len(colliders), 9)
+        self.assertEqual(len(visuals), 13)
+        for leg in ("front_left", "front_right", "rear_left", "rear_right"):
+            self.assertIn(f"{leg}_hip_link_geom", visuals)
+
+        disable_rollingquad_self_collision_3d(model)
+        for name in visuals:
+            gid = model.geom(name).id
+            self.assertEqual(
+                (int(model.geom_contype[gid]), int(model.geom_conaffinity[gid])),
+                (0, 0),
+            )
+        floor_id = model.geom("floor").id
+        configure_floor_contact_friction_3d(
+            model, floor_geom_id=floor_id, friction_scale=1.0
+        )
+
+    def test_cg12_dt2_physics_profile_preserves_50hz_control(self) -> None:
+        cfg = physics_profile_3d("cg12_dt2")
+        self.assertEqual(cfg.physics_profile, "cg12_dt2")
+        self.assertAlmostEqual(cfg.physics_timestep, 0.002, places=9)
+        self.assertEqual(cfg.action_repeat, 10)
+        self.assertAlmostEqual(cfg.control_timestep, 0.02, places=9)
+        self.assertEqual(cfg.solver_name, "cg")
+        self.assertEqual(cfg.solver_iterations, 12)
+        self.assertEqual(cfg.solver_ls_iterations, 6)
 
 
 if __name__ == "__main__":

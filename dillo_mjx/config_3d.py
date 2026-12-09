@@ -11,6 +11,7 @@ PHYSICS_PROFILE_NAMES_3D = (
     "newton4",
     "newton8",
     "cg12",
+    "cg12_dt2",
     "cg20",
 )
 
@@ -25,6 +26,7 @@ GEOMETRY_NAMES_3D = (
     # folded shanks clear each other under the selective self-collision ABI.
     "rollingquad_2_abd10",
     "rollingquad_2_abd10_no_self_collision",
+    "rollingquad_2_abd10_convex",
     # Analytic-primitive collision with the same -10/+10 deg abduction offset.
     # This is the training geometry; the full CAD mesh is used only for
     # verification because mesh-vs-mesh contact is too expensive for MJX.
@@ -474,6 +476,19 @@ def physics_profile_3d(
             cone_name="elliptic",
             jacobian_name="dense",
             action_repeat=20,
+            solver_iterations=12,
+            solver_ls_iterations=6,
+        )
+    if name == "cg12_dt2":
+        return replace(
+            base,
+            physics_profile="cg12_dt2",
+            physics_timestep=0.002,
+            solver_name="cg",
+            integrator_name="implicitfast",
+            cone_name="elliptic",
+            jacobian_name="dense",
+            action_repeat=10,
             solver_iterations=12,
             solver_ls_iterations=6,
         )

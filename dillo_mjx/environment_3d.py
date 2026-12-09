@@ -91,6 +91,10 @@ ROLLINGQUAD_2_ABD10_NO_SELF_COLLISION_MODEL_PATH_3D = (
     PROJECT_ROOT / "assets" / "rollingquad_description_2" / "mjcf"
     / "rollingquad_abd10_no_self_collision.xml"
 )
+ROLLINGQUAD_2_ABD10_CONVEX_MODEL_PATH_3D = (
+    PROJECT_ROOT / "assets" / "rollingquad_description_2" / "mjcf"
+    / "rollingquad_abd10_convex.xml"
+)
 ROLLINGQUAD_2_PRIMITIVE_ABD10_MODEL_PATH_3D = (
     PROJECT_ROOT
     / "assets"
@@ -121,7 +125,12 @@ ROLLINGQUAD_GEOMETRIES_3D = (
     "rollingquad_2_primitive",
     "rollingquad_2_abd10",
     "rollingquad_2_abd10_no_self_collision",
+    "rollingquad_2_abd10_convex",
     "rollingquad_2_primitive_abd10",
+)
+NO_SELF_COLLISION_ROLLINGQUAD_GEOMETRIES_3D = (
+    "rollingquad_2_abd10_no_self_collision",
+    "rollingquad_2_abd10_convex",
 )
 # Analytic-primitive collision variants (with or without the baked abduction
 # offset).  These use capsule/cylinder/sphere geoms and a capsule-arc shell, so
@@ -139,6 +148,7 @@ MODEL_PATHS_3D = {
     "rollingquad_2_primitive": ROLLINGQUAD_2_PRIMITIVE_MODEL_PATH_3D,
     "rollingquad_2_abd10": ROLLINGQUAD_2_ABD10_MODEL_PATH_3D,
     "rollingquad_2_abd10_no_self_collision": ROLLINGQUAD_2_ABD10_NO_SELF_COLLISION_MODEL_PATH_3D,
+    "rollingquad_2_abd10_convex": ROLLINGQUAD_2_ABD10_CONVEX_MODEL_PATH_3D,
     "rollingquad_2_primitive_abd10": ROLLINGQUAD_2_PRIMITIVE_ABD10_MODEL_PATH_3D,
 }
 # hfield-floor variants used when the terrain curriculum is enabled.  The
@@ -203,6 +213,7 @@ CEM_CONTROLLER_PATHS_3D = {
     # zero-contact reference. Abduction still comes from the compact keyframe.
     "rollingquad_2_abd10": ROLLINGQUAD_2_ABD10_HIGH_SPEED_CEM_CONTROLLER,
     "rollingquad_2_abd10_no_self_collision": ROLLINGQUAD_2_ABD10_HIGH_SPEED_CEM_CONTROLLER,
+    "rollingquad_2_abd10_convex": ROLLINGQUAD_2_ABD10_HIGH_SPEED_CEM_CONTROLLER,
     "rollingquad_2_primitive_abd10": ROLLINGQUAD_2_PRIMITIVE_CEM_CONTROLLER,
 }
 DEFAULT_3D_CEM_CONTROLLER = ROLLINGQUAD_2_CEM_CONTROLLER
@@ -394,18 +405,24 @@ def configure_pupper_shell_collisions_3d(model, *, enabled: bool) -> None:
 
 
 def disable_rollingquad_self_collision_3d(model) -> None:
-    """Set every robot geom to collide with the floor only.
+    """Set colliding robot geoms to collide with the floor only.
 
     This drops the selective self-collision whitelist so the full CAD mesh can
-    be used without the expensive mesh-vs-mesh self-contact pairs.  It must be
-    called only after :func:`validate_rolling_morphology_3d` has confirmed the
-    original whitelist contract.
+    be used without the expensive mesh-vs-mesh self-contact pairs.  Geoms that
+    are already non-colliding visual geometry ``(0, 0)`` stay disabled so visual
+    meshes are never promoted into collision.
     """
 
     for geom_id in range(model.ngeom):
-        if int(model.geom_bodyid[geom_id]) != 0:
-            model.geom_contype[geom_id] = 0
-            model.geom_conaffinity[geom_id] = 1
+        if int(model.geom_bodyid[geom_id]) == 0:
+            continue
+        if (
+            int(model.geom_contype[geom_id]) == 0
+            and int(model.geom_conaffinity[geom_id]) == 0
+        ):
+            continue
+        model.geom_contype[geom_id] = 0
+        model.geom_conaffinity[geom_id] = 1
 
 
 ROLLINGQUAD_SELF_COLLISION_MASKS_3D = {
@@ -568,6 +585,8 @@ def validate_rollingquad_no_self_collision_contract_3d(model, geometry) -> None:
     ) != (1, 0):
         raise ValueError(f"{geometry} floor collision mask must be (1, 0)")
 
+    allow_visual_only = geometry == "rollingquad_2_abd10_convex"
+    colliding_names: set[str] = set()
     for geom_id in range(model.ngeom):
         if int(model.geom_bodyid[geom_id]) == 0:
             continue
@@ -575,11 +594,31 @@ def validate_rollingquad_no_self_collision_contract_3d(model, geometry) -> None:
             int(model.geom_contype[geom_id]),
             int(model.geom_conaffinity[geom_id]),
         )
-        if actual != (0, 1):
-            name = model.geom(geom_id).name
+        name = model.geom(geom_id).name
+        if actual == (0, 1):
+            colliding_names.add(name)
+            continue
+        if allow_visual_only and actual == (0, 0):
+            continue
+        expected = "(0, 1) or (0, 0)" if allow_visual_only else "(0, 1)"
+        raise ValueError(
+            f"{geometry} no-self-collision mask mismatch for {name}: "
+            f"expected {expected}, got {actual}"
+        )
+
+    if allow_visual_only:
+        required_colliders = {
+            "torso_mesh",
+            *FOOT_GEOM_NAMES_3D,
+            "front_left_thigh_geom",
+            "front_right_thigh_geom",
+            "rear_left_thigh_geom",
+            "rear_right_thigh_geom",
+        }
+        missing = sorted(required_colliders - colliding_names)
+        if missing:
             raise ValueError(
-                f"{geometry} no-self-collision mask mismatch for {name}: "
-                f"expected (0, 1), got {actual}"
+                f"{geometry} is missing floor-colliding rolling geoms: {missing}"
             )
 
     for pair_id in range(model.npair):
@@ -712,7 +751,7 @@ def validate_rolling_morphology_3d(model, geometry: str) -> None:
 
     import mujoco
 
-    if geometry == "rollingquad_2_abd10_no_self_collision":
+    if geometry in NO_SELF_COLLISION_ROLLINGQUAD_GEOMETRIES_3D:
         validate_rollingquad_no_self_collision_contract_3d(model, geometry)
     elif geometry in ROLLINGQUAD_GEOMETRIES_3D:
         validate_rollingquad_self_collision_contract_3d(model, geometry)
@@ -1258,6 +1297,11 @@ def make_brax_env_3d(
                 # rolling contact rewards and diagnostics.
                 for geom_id in range(self.mj_model.ngeom):
                     if geom_id in foot_geom_ids:
+                        continue
+                    if (
+                        int(self.mj_model.geom_contype[geom_id]) == 0
+                        and int(self.mj_model.geom_conaffinity[geom_id]) == 0
+                    ):
                         continue
                     if int(self.mj_model.geom_bodyid[geom_id]) != 0:
                         shell_geom_ids.append(int(geom_id))

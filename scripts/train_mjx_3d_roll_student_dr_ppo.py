@@ -15,6 +15,7 @@ import time
 import numpy as np
 
 from dillo_mjx.cem_reference import load_cem_reference
+from dillo_mjx.config_3d import PHYSICS_PROFILE_NAMES_3D
 from dillo_mjx.deployment_rolling_3d import (
     HARDWARE_CONTROLLER_JOINT_NAMES_3D,
     ROLLING_DEPLOY_OBSERVATION_SIZE_3D,
@@ -83,6 +84,12 @@ def parse_args(argv=None):
         choices=ROLLINGQUAD_GEOMETRIES_3D,
         default="rollingquad_2",
         help="collision geometry used for Student DR rollouts",
+    )
+    parser.add_argument(
+        "--physics-profile",
+        choices=PHYSICS_PROFILE_NAMES_3D,
+        default="cg20",
+        help="physics solver and timestep profile (default: cg20)",
     )
     parser.add_argument(
         "--restore-ppo",

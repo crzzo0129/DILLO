@@ -15,6 +15,7 @@ from dillo_mjx.deployment_rolling_3d import (
 TRANSITION_GEOMETRY_NAMES_3D = (
     "rollingquad_2", "rollingquad_2_primitive",
     "rollingquad_2_abd10_no_self_collision",
+    "rollingquad_2_abd10_convex",
 )
 TRANSITION_PHYSICS_PROFILE_NAMES_3D = ("accurate", "newton4", "cg12")
 TRANSITION_CURRICULUM_STAGE_NAMES_3D = (

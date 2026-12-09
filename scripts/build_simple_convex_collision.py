@@ -214,6 +214,10 @@ def _mesh_budget(name: str, args: argparse.Namespace) -> int:
         return args.foot_max_vertices
     if "torso" in lowered:
         return args.torso_max_vertices
+    if args.thigh_max_vertices is not None and (
+        "upperleg" in lowered or "thigh" in lowered
+    ):
+        return args.thigh_max_vertices
     return args.max_vertices
 
 
@@ -248,6 +252,19 @@ def build(args: argparse.Namespace) -> dict[str, object]:
         for element in asset.findall("mesh")
         if element.get("name") and element.get("file")
     }
+    disabled_substrings = tuple(args.disable_collision_geoms or ())
+    disabled_geom_names: list[str] = []
+    for geom in root.iter("geom"):
+        if geom.get("type") != "mesh" or geom.get("mesh") not in mesh_assets:
+            continue
+        geom_name = geom.get("name") or ""
+        if any(substr in geom_name for substr in disabled_substrings):
+            geom.set("contype", "0")
+            geom.set("conaffinity", "0")
+            geom.set("group", "2")
+            if geom_name:
+                disabled_geom_names.append(geom_name)
+
     collision_geoms = [
         geom
         for geom in root.iter("geom")
@@ -355,8 +372,10 @@ def build(args: argparse.Namespace) -> dict[str, object]:
         "visual_mode": args.visual_mode,
         "directions": args.directions,
         "default_max_vertices": args.max_vertices,
+        "thigh_max_vertices": args.thigh_max_vertices,
         "foot_max_vertices": args.foot_max_vertices,
         "torso_max_vertices": args.torso_max_vertices,
+        "disabled_collision_geoms": disabled_geom_names,
         "note": (
             "Support loss is reported in raw mesh units. The RollingQuad STL files "
             "use metres, so multiply by 1000 to read millimetres."
@@ -408,6 +427,12 @@ def _parser() -> argparse.ArgumentParser:
         help="Vertex budget for hip and thigh meshes (default: 96)",
     )
     parser.add_argument(
+        "--thigh-max-vertices",
+        type=int,
+        default=None,
+        help="Optional vertex budget for thigh/upper-leg meshes (defaults to --max-vertices)",
+    )
+    parser.add_argument(
         "--foot-max-vertices",
         type=int,
         default=192,
@@ -418,6 +443,12 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=128,
         help="Vertex budget for the torso mesh (default: 128)",
+    )
+    parser.add_argument(
+        "--disable-collision-geoms",
+        nargs="*",
+        default=[],
+        help="Geom-name substrings whose mesh geoms become visual-only (contype=0 conaffinity=0 group=2)",
     )
     parser.add_argument(
         "--directions",
@@ -444,6 +475,8 @@ def main() -> None:
     for name in ("max_vertices", "foot_max_vertices", "torso_max_vertices"):
         if getattr(args, name) < 4:
             raise SystemExit(f"--{name.replace('_', '-')} must be at least 4")
+    if args.thigh_max_vertices is not None and args.thigh_max_vertices < 4:
+        raise SystemExit("--thigh-max-vertices must be at least 4")
     if args.directions < 64:
         raise SystemExit("--directions must be at least 64")
     build(args)
