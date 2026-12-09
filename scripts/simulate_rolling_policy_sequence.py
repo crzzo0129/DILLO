@@ -121,6 +121,11 @@ def run(args, snapshot_callback=None):
     stable_duration = longest_stable = 0.
     peak_torque = 0.
     min_candidate_delta = None
+    compact_q = np.asarray(model.key_qpos[model.key('compact').id][qi], dtype=np.float32)
+    crouch_ramp_s = float(getattr(args, 'crouch_ramp_s', 0.0))
+    crouch_settle_s = float(getattr(args, 'crouch_settle_s', 0.15))
+    crouch_ticks = 0
+    crouch_start_q = compact_q.copy()
     transition_config = policies['rolling'].doc.get('handoff_command_transition', {})
     initial_speed = transition_config.get('runtime_initial_speed_estimate_m_s')
     if initial_speed is not None:
@@ -177,8 +182,14 @@ def run(args, snapshot_callback=None):
         if tick == next_policy_tick:
             next_policy_tick += 20
             if phase == 'hold':
-                phase = 'startup'
-                event('stand_to_roll_enabled')
+                if crouch_ramp_s > 0.:
+                    phase = 'crouch'
+                    crouch_ticks = 0
+                    crouch_start_q = np.asarray(data.qpos[qi], dtype=np.float32)
+                    event('crouch_for_roll_enabled')
+                else:
+                    phase = 'startup'
+                    event('stand_to_roll_enabled')
             if phase == 'startup':
                 rolled += wrap(pitch - previous_pitch)
                 previous_pitch = pitch
@@ -245,35 +256,59 @@ def run(args, snapshot_callback=None):
                     rolling_phase=integrated_roll_phase, healthy=RollingHandoff.healthy(R[2, 1], gyro[1]))
                 if snapshot is not None:
                     return snapshot
-            policy = policies['rolling' if continuous else phase]
-            fill(history[0], policy, applied_command, R, gyro)
-            raw = policy(history.reshape(-1))
-            target = policy.target(raw)
-            if smooth:
-                if phase == 'blending':
-                    fill(startup_history[0], policies['startup'], [0, 0, 0], R, gyro)
-                    startup_history[0, 24:36] = effective_action(policies['startup'], last_target)
-                    startup_raw = policies['startup'](startup_history.reshape(-1))
-                    target = (1-handoff.alpha)*policies['startup'].target(startup_raw) + handoff.alpha*target
-                    startup_history = np.roll(startup_history, 1, axis=0)
-                limiter_ticks += int(np.max(np.abs(target-last_target)) > .12)
-                target = np.clip(target, last_target-.12, last_target+.12)
-                if phase == 'blending':
-                    startup_history[0, 24:36] = effective_action(policies['startup'], target)
-                max_applied_delta = max(max_applied_delta, float(np.max(np.abs(target-last_target))))
-            if phase == 'stop':
-                cap = np.asarray(policy.doc['target_rate_limits_rad_s']) * policy.doc['target_rate_limit_timestep_s']
-                target = np.clip(target, last_target - cap, last_target + cap)
-            history = np.roll(history, 1, axis=0)
-            history[0, 24:36] = effective_action(policy, target) if smooth else raw
-            last_target = target
-            data.ctrl[ai] = target
-            alpha = handoff.alpha if smooth and phase == 'blending' else 1.
-            kp = alpha*policy.kps + (1-alpha)*policies['startup'].kps
-            kd = alpha*policy.kds + (1-alpha)*policies['startup'].kds
-            model.actuator_gainprm[ai, 0] = kp
-            model.actuator_biasprm[ai, 1] = -kp
-            model.actuator_biasprm[ai, 2] = -kd
+            if phase == 'crouch':
+                crouch_ticks += 1
+                ramp_ticks = max(1, int(round(crouch_ramp_s / .02)))
+                settle_ticks = max(0, int(round(crouch_settle_s / .02)))
+                u = min(1., crouch_ticks / ramp_ticks)
+                target = (1. - u) * crouch_start_q + u * compact_q
+                policy = policies['startup']
+                history = np.roll(history, 1, axis=0)
+                history[0, 24:36] = effective_action(policy, target)
+                last_target = target
+                data.ctrl[ai] = target
+                model.actuator_gainprm[ai, 0] = policy.kps
+                model.actuator_biasprm[ai, 1] = -policy.kps
+                model.actuator_biasprm[ai, 2] = -policy.kds
+                if crouch_ticks >= ramp_ticks + settle_ticks:
+                    phase = 'startup'
+                    rolled = 0.
+                    previous_pitch = pitch
+                    policy_ticks = 0
+                    window_ticks = 0
+                    history = cold_history()
+                    history[:, 24:36] = effective_action(policy, target)
+                    event('stand_to_roll_enabled')
+            else:
+                policy = policies['rolling' if continuous else phase]
+                fill(history[0], policy, applied_command, R, gyro)
+                raw = policy(history.reshape(-1))
+                target = policy.target(raw)
+                if smooth:
+                    if phase == 'blending':
+                        fill(startup_history[0], policies['startup'], [0, 0, 0], R, gyro)
+                        startup_history[0, 24:36] = effective_action(policies['startup'], last_target)
+                        startup_raw = policies['startup'](startup_history.reshape(-1))
+                        target = (1-handoff.alpha)*policies['startup'].target(startup_raw) + handoff.alpha*target
+                        startup_history = np.roll(startup_history, 1, axis=0)
+                    limiter_ticks += int(np.max(np.abs(target-last_target)) > .12)
+                    target = np.clip(target, last_target-.12, last_target+.12)
+                    if phase == 'blending':
+                        startup_history[0, 24:36] = effective_action(policies['startup'], target)
+                    max_applied_delta = max(max_applied_delta, float(np.max(np.abs(target-last_target))))
+                if phase == 'stop':
+                    cap = np.asarray(policy.doc['target_rate_limits_rad_s']) * policy.doc['target_rate_limit_timestep_s']
+                    target = np.clip(target, last_target - cap, last_target + cap)
+                history = np.roll(history, 1, axis=0)
+                history[0, 24:36] = effective_action(policy, target) if smooth else raw
+                last_target = target
+                data.ctrl[ai] = target
+                alpha = handoff.alpha if smooth and phase == 'blending' else 1.
+                kp = alpha*policy.kps + (1-alpha)*policies['startup'].kps
+                kd = alpha*policy.kds + (1-alpha)*policies['startup'].kds
+                model.actuator_gainprm[ai, 0] = kp
+                model.actuator_biasprm[ai, 1] = -kp
+                model.actuator_biasprm[ai, 2] = -kd
         mujoco.mj_step(model, data)
         integrated_roll_phase += dt * float(data.qvel[4])
         if not np.isfinite(data.qpos).all() or not np.isfinite(data.qvel).all():
@@ -387,6 +422,8 @@ def main():
     p.add_argument('--video', action='store_true')
     p.add_argument('--handoff-mode', choices=('smooth', 'controller', 'prescribed'), default='smooth',
                    help='smooth: new staged handoff; controller: legacy direct gate; prescribed: simulation-only direct bypass')
+    p.add_argument('--crouch-ramp-s', type=float, default=0.0)
+    p.add_argument('--crouch-settle-s', type=float, default=0.15)
     args = p.parse_args()
     if args.out.exists():p.error('Use a new output directory')
     if not math.isfinite(args.yaw_start_delay) or args.yaw_start_delay < 0:

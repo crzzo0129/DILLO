@@ -168,6 +168,13 @@ def run_stage4_trial(task_args: dict) -> dict:
     rolled = 0.0
     R0 = data.xmat[torso].reshape(3, 3)
     prev_pitch = math.atan2(float(R0[2, 0]), float(R0[2, 2]))
+    compact_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, "compact")
+    compact_q = np.asarray(model.key_qpos[compact_id][qi], dtype=np.float32) if compact_id >= 0 else policies["s2r"].center.copy()
+    crouch_ramp_s = float(task_args.get("crouch_ramp_s", 0.45))
+    crouch_settle_s = float(task_args.get("crouch_settle_s", 0.15))
+    s2r_crouch_phase = False
+    s2r_crouch_ticks = 0
+    s2r_start_q = compact_q.copy()
     handoff = None
     s2r_window_ticks = 0
     startup_history = None
@@ -203,10 +210,17 @@ def run_stage4_trial(task_args: dict) -> dict:
                     rolled = 0.0
                     prev_pitch = pitch
                     s2r_window_ticks = 0
-                    history = cold_history()
-                    history[:, 24:36] = effective_action(policies["s2r"], last_target)
                     apply_pd(policies["s2r"])
-                    switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "WALK->STAND_TO_ROLL"})
+                    if crouch_ramp_s > 0.0:
+                        s2r_crouch_phase = True
+                        s2r_crouch_ticks = 0
+                        s2r_start_q = np.asarray(data.qpos[qi], dtype=np.float32)
+                        switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "WALK->CROUCH_FOR_ROLL"})
+                    else:
+                        s2r_crouch_phase = False
+                        history = cold_history()
+                        history[:, 24:36] = effective_action(policies["s2r"], last_target)
+                        switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "WALK->STAND_TO_ROLL"})
             elif mode in ("ROLL", "BRAKE_FOR_STAND"):
                 cmd_vx_det = 0.55 if mode == "ROLL" else 0.38
                 det = estimator.update(history, policies["roll"].scale, mode="roll", cmd_vx=cmd_vx_det)
@@ -236,33 +250,49 @@ def run_stage4_trial(task_args: dict) -> dict:
             target = pol.target(raw)
         elif mode == "STAND_TO_ROLL":
             pol = policies["s2r"]
-            rolled += wrap(pitch - prev_pitch)
-            prev_pitch = pitch
-            s2r_ticks += 1
-            raw = _step_policy(pol, history, np.zeros(3, dtype=np.float32), R, gyro, data.qpos[qi], last_target)
-            target = pol.target(raw)
-            if s2r_ticks >= 45 and abs(rolled) >= 1.8 * math.pi and abs(gyro[1]) >= 0.5:
-                cand_cmd = np.array([0.55, 0.0, 0.0], dtype=np.float32)
-                cand = remap(history, pol, policies["roll"], last_target, cand_cmd)
-                if cand is not None:
-                    cand[0, 0:3] = gyro
-                    cand[0, 3:6] = R.T @ np.array([0.0, 0.0, -1.0], dtype=np.float32)
-                    cand[0, 12:24] = data.qpos[qi] - policies["roll"].center
-                    r_raw = np.clip(policies["roll"](cand.reshape(-1)), -1.0, 1.0)
-                    delta = float(np.max(np.abs(policies["roll"].target(r_raw) - last_target)))
-                    valid = RollingHandoff.window(pitch, float(R[2, 1]), float(gyro[1]), delta)
-                    s2r_window_ticks = s2r_window_ticks + 1 if valid else 0
-                    if s2r_window_ticks >= 2 or s2r_ticks >= 200:
-                        startup_history = history.copy()
-                        history = cand
-                        mode = "ROLL"
-                        handoff = RollingHandoff(initial_speed=0.55)
-                        fsm.complete_stand_to_roll()
-                        estimator.reset()
-                        apply_pd(policies["roll"])
-                        switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "STAND_TO_ROLL->ROLL"})
-                else:
+            if s2r_crouch_phase:
+                s2r_crouch_ticks += 1
+                ramp_ticks = max(1, int(round(crouch_ramp_s / CONTROL_DT_S)))
+                settle_ticks = max(0, int(round(crouch_settle_s / CONTROL_DT_S)))
+                u = min(1.0, s2r_crouch_ticks / ramp_ticks)
+                target = (1.0 - u) * s2r_start_q + u * compact_q
+                if s2r_crouch_ticks >= ramp_ticks + settle_ticks:
+                    s2r_crouch_phase = False
+                    s2r_ticks = 0
+                    rolled = 0.0
+                    prev_pitch = pitch
                     s2r_window_ticks = 0
+                    history = cold_history()
+                    history[:, 24:36] = effective_action(pol, target)
+                    switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "CROUCH->STAND_TO_ROLL"})
+            else:
+                rolled += wrap(pitch - prev_pitch)
+                prev_pitch = pitch
+                s2r_ticks += 1
+                raw = _step_policy(pol, history, np.zeros(3, dtype=np.float32), R, gyro, data.qpos[qi], last_target)
+                target = pol.target(raw)
+                if s2r_ticks >= 45 and abs(rolled) >= 1.8 * math.pi and abs(gyro[1]) >= 0.5:
+                    cand_cmd = np.array([0.55, 0.0, 0.0], dtype=np.float32)
+                    cand = remap(history, pol, policies["roll"], last_target, cand_cmd)
+                    if cand is not None:
+                        cand[0, 0:3] = gyro
+                        cand[0, 3:6] = R.T @ np.array([0.0, 0.0, -1.0], dtype=np.float32)
+                        cand[0, 12:24] = data.qpos[qi] - policies["roll"].center
+                        r_raw = np.clip(policies["roll"](cand.reshape(-1)), -1.0, 1.0)
+                        delta = float(np.max(np.abs(policies["roll"].target(r_raw) - last_target)))
+                        valid = RollingHandoff.window(pitch, float(R[2, 1]), float(gyro[1]), delta)
+                        s2r_window_ticks = s2r_window_ticks + 1 if valid else 0
+                        if s2r_window_ticks >= 2 or s2r_ticks >= 200:
+                            startup_history = history.copy()
+                            history = cand
+                            mode = "ROLL"
+                            handoff = RollingHandoff(initial_speed=0.55)
+                            fsm.complete_stand_to_roll()
+                            estimator.reset()
+                            apply_pd(policies["roll"])
+                            switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "STAND_TO_ROLL->ROLL"})
+                    else:
+                        s2r_window_ticks = 0
         elif mode in ("ROLL", "BRAKE_FOR_STAND"):
             pol = policies["roll"]
             req_vx = 0.55 if mode == "ROLL" else 0.38
@@ -397,6 +427,8 @@ def main(argv=None):
     parser.add_argument("--xml", type=Path, default=DEFAULT_ROLL_XML)
     parser.add_argument("--seeds", type=int, default=4)
     parser.add_argument("--max-seconds", type=float, default=30.0)
+    parser.add_argument("--crouch-ramp-s", type=float, default=0.45)
+    parser.add_argument("--crouch-settle-s", type=float, default=0.15)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -410,6 +442,8 @@ def main(argv=None):
                     "strategy": strategy,
                     "seed": 400 + s,
                     "max_seconds": args.max_seconds,
+                    "crouch_ramp_s": args.crouch_ramp_s,
+                    "crouch_settle_s": args.crouch_settle_s,
                     "walk_policy": str(args.walk_policy.resolve()),
                     "s2r_policy": str(args.s2r_policy.resolve()),
                     "roll_policy": str(args.roll_policy.resolve()),
