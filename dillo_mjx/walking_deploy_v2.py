@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date
 import functools
 import hashlib
@@ -223,6 +223,12 @@ def parse_args(argv=None):
         type=Path,
         default=DEFAULT_TRAINING_XML,
         help="MJCF used for PPO; exported policy ABI is unchanged",
+    )
+    parser.add_argument(
+        "--terrain-max-height",
+        type=float,
+        default=0.0,
+        help="enable rough heightfield terrain with given max height in meters (e.g. 0.035)",
     )
     parser.add_argument("--allow-existing-output", action="store_true")
     parser.add_argument(
@@ -534,6 +540,8 @@ def parse_args(argv=None):
         parser.error("--stand-probability must be in [0, 1]")
     if args.command_deadzone < 0.0:
         parser.error("--command-deadzone must be nonnegative")
+    if not math.isfinite(args.terrain_max_height) or args.terrain_max_height < 0.0:
+        parser.error("--terrain-max-height must be finite and nonnegative")
     if args.train_speed_range is not None:
         speed_min, speed_max = args.train_speed_range
         if (
@@ -669,6 +677,13 @@ def _run(args):
     else:
         base.DEPLOY_DR = False
         base.w3.DOMAIN_RANDOMIZE = False
+    if args.terrain_max_height > 0.0:
+        if args.terrain_max_height < base.TERRAIN_CONFIG.min_height_m:
+            base.TERRAIN_CONFIG = replace(
+                base.TERRAIN_CONFIG,
+                min_height_m=args.terrain_max_height,
+            )
+        base.enable_deploy_terrain(args.terrain_max_height)
 
     class DeployEnvV2(base.DeployEnv):
         def __init__(
@@ -1309,6 +1324,7 @@ def _run(args):
         "preset": args.preset,
         "stage": args.stage,
         "command_stage": args.command_stage,
+        "terrain_max_height_m": args.terrain_max_height,
         "seed": args.seed,
         "values": args.values,
         "episode_length": args.episode_length,
