@@ -20,6 +20,7 @@ from dillo_mjx.deployment_rolling_3d import (
     HARDWARE_CONTROLLER_JOINT_NAMES_3D,
     ROLLING_DEPLOY_OBSERVATION_SIZE_3D,
     controller_action_to_effective_action_3d,
+    effective_action_to_controller_action_3d,
 )
 from dillo_mjx.environment_3d import (
     FORWARD_COMMAND_LOOKUP_SPEEDS_M_S,
@@ -90,6 +91,12 @@ def parse_args(argv=None):
         choices=PHYSICS_PROFILE_NAMES_3D,
         default="cg20",
         help="physics solver and timestep profile (default: cg20)",
+    )
+    parser.add_argument(
+        "--abduction-action-scale",
+        type=float,
+        default=0.0,
+        help="optional small abduction action scale in radians around baked +-10 deg (e.g. 0.07; max 0.105)",
     )
     parser.add_argument(
         "--restore-ppo",
@@ -289,6 +296,8 @@ def parse_args(argv=None):
         args.deceleration_command_probability = 0.0
     if args.steering_calibration is not None and not args.command_conditioned:
         parser.error("--steering-calibration requires --command-conditioned")
+    if not 0.0 <= args.abduction_action_scale <= 0.105:
+        parser.error("--abduction-action-scale must be in [0.0, 0.105] rad")
     if args.fixed_eval_envs is None:
         args.fixed_eval_envs = 64 if args.dr_strength == 0 else 0
     if args.rolling_snapshots is None:
@@ -541,9 +550,12 @@ def main(argv=None):
             value = jnn.elu(value @ layer["kernel"] + layer["bias"])
         head = student_layers[student_head_name]
         controller_action = jp.tanh(value @ head["kernel"] + head["bias"])
-        return controller_action_to_effective_action_3d(
+        effective = controller_action_to_effective_action_3d(
             jp, controller_action
         )
+        if args.abduction_action_scale > 0.0:
+            return effective_action_to_controller_action_3d(jp, effective)
+        return effective
 
     reference = load_cem_reference(
         args.controller,
@@ -623,6 +635,7 @@ def main(argv=None):
             snapshot_sampling_cdf=snapshot_sampling_cdf,
             resample_commands_on_reset=resample_commands,
             deceleration_command_probability=deceleration_probability,
+            abduction_action_scale=args.abduction_action_scale,
         )
 
     train_pool = eval_pool = None
@@ -726,6 +739,7 @@ def main(argv=None):
                 student_params,
                 hidden_layers=tuple(args.hidden_layers),
                 initial_std=args.initial_policy_std,
+                action_size=train_env.action_size,
             )
 
         def apply_policy(normalizer, params, observation):
@@ -792,6 +806,8 @@ def main(argv=None):
     )
     args.out.mkdir(parents=True, exist_ok=True)
     controller_config = student_controller_config(train_env.mj_model)
+    if args.abduction_action_scale > 0.0:
+        controller_config["action_scale"] = [float(args.abduction_action_scale), 0.8, 1.2] * 4
     controller_config['forward_velocity_frame'] = task.forward_velocity_frame
     if args.handoff_bank is not None:
         if task.handoff_speed_slew_m_s2 > 0:
@@ -916,7 +932,8 @@ def main(argv=None):
         "reward_config": asdict(reward_config),
         "snapshot_pools": snapshot_summary,
         "training_snapshot_sampling": sampling_summary,
-        "policy_action_size": ROLLING_STUDENT_PPO_ACTION_SIZE_3D,
+        "policy_action_size": train_env.action_size,
+        "abduction_action_scale": args.abduction_action_scale,
         "controller_action_size": 12,
         "student_anchor_weight": args.student_anchor_weight,
         "runtime": describe_runtime(),
@@ -1082,7 +1099,7 @@ def main(argv=None):
         "[rolling Student DR PPO]\n"
         f"  student={args.student.resolve()}\n"
         f"  restore={restore_source}\n"
-        f"  actor=720D-real -> 8D-effective critic={critic_observation_size}D-privileged\n"
+        f"  actor=720D-real -> {train_env.action_size}D-effective critic={critic_observation_size}D-privileged\n"
         f"  command_conditioned={args.command_conditioned} "
         f"vx={args.forward_command_min_m_s:g}..{args.forward_command_max_m_s:g}m/s\n"
         f"  reset={'cached rolling snapshots' if args.rolling_snapshots else args.reset_pose} "

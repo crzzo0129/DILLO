@@ -17,7 +17,7 @@ TRANSITION_GEOMETRY_NAMES_3D = (
     "rollingquad_2_abd10_no_self_collision",
     "rollingquad_2_abd10_convex",
 )
-TRANSITION_PHYSICS_PROFILE_NAMES_3D = ("accurate", "newton4", "cg12")
+TRANSITION_PHYSICS_PROFILE_NAMES_3D = ("accurate", "newton4", "cg12", "cg12_dt2")
 TRANSITION_CURRICULUM_STAGE_NAMES_3D = (
     "walking_start",
     "deploy_near_stand",
@@ -300,6 +300,12 @@ def transition_physics_profile_3d(
     if name == "cg12":
         return replace(
             base, physics_profile=name, solver_name="cg",
+            solver_iterations=12, solver_ls_iterations=6,
+        )
+    if name == "cg12_dt2":
+        return replace(
+            base, physics_profile=name, solver_name="cg",
+            physics_timestep=0.002, action_repeat=10,
             solver_iterations=12, solver_ls_iterations=6,
         )
     raise ValueError(f"unknown transition physics profile: {name}")

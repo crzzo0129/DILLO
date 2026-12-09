@@ -6,6 +6,7 @@ from dillo_mjx.deployment_rolling_3d import (
     CONTROLLER_JOINT_NAMES_3D,
     ROLLING_CONTROLLER_ACTION_SIZE_3D,
     ROLLING_DEPLOY_OBSERVATION_SIZE_3D,
+    controller_action_to_effective_action_3d,
     effective_action_to_controller_action_3d,
     initial_rolling_deploy_history_3d,
     push_rolling_deploy_frame_3d,
@@ -30,6 +31,7 @@ def make_rolling_student_dr_env_3d(
     snapshot_sampling_cdf=None,
     resample_commands_on_reset: bool = False,
     deceleration_command_probability: float = 0.0,
+    abduction_action_scale: float = 0.0,
 ):
     """Wrap the direct rolling task with real observations and deploy effects."""
 
@@ -47,6 +49,15 @@ def make_rolling_student_dr_env_3d(
         raise ValueError("minimum_success_turns must be nonnegative")
     if not 0.0 <= deceleration_command_probability <= 1.0:
         raise ValueError("deceleration_command_probability must be in [0, 1]")
+    if not 0.0 <= abduction_action_scale <= 0.105:
+        raise ValueError("abduction_action_scale must be in [0.0, 0.105] rad")
+    use_abduction = abduction_action_scale > 0.0
+    ppo_action_size = (
+        ROLLING_CONTROLLER_ACTION_SIZE_3D
+        if use_abduction
+        else ROLLING_STUDENT_PPO_ACTION_SIZE_3D
+    )
+    abduction_indices = jp.asarray((0, 3, 6, 9))
     if snapshot_sampling_cdf is not None:
         if snapshot_pool is None or snapshot_sampling_cdf.shape != (snapshot_pool[1].shape[0],):
             raise ValueError("snapshot sampling CDF must match the reset pool")
@@ -111,7 +122,7 @@ def make_rolling_student_dr_env_3d(
 
         @property
         def action_size(self):
-            return ROLLING_STUDENT_PPO_ACTION_SIZE_3D
+            return ppo_action_size
 
         @property
         def backend(self):
@@ -177,7 +188,7 @@ def make_rolling_student_dr_env_3d(
                 base_state = self.base_env.reset(base_key)
                 reset_history = initial_rolling_deploy_history_3d(jp)
                 previous_controller_action = jp.zeros((ROLLING_CONTROLLER_ACTION_SIZE_3D,))
-                reset_applied_action = jp.zeros((ROLLING_STUDENT_PPO_ACTION_SIZE_3D,))
+                reset_applied_action = jp.zeros((ppo_action_size,))
             else:
                 if snapshot_sampling_cdf is None:
                     index = jax.random.randint(base_key, (), 0, snapshot_pool[1].shape[0])
@@ -189,7 +200,11 @@ def make_rolling_student_dr_env_3d(
                 base_state, reset_history, previous_controller_action = jax.tree_util.tree_map(
                     lambda value: jp.take(value, index, axis=0), snapshot_pool
                 )
-                reset_applied_action = base_state.info["last_action"]
+                reset_applied_action = (
+                    previous_controller_action
+                    if use_abduction
+                    else base_state.info["last_action"]
+                )
                 reset_action_ramp = jp.where(base_state.info["handoff_snapshot"] > .5,
                                             1., base_state.metrics["startup_action_ramp"])
                 # Preserve physical time, phases, contacts and progress
@@ -417,8 +432,9 @@ def make_rolling_student_dr_env_3d(
             info = {
                 **base_state.info,
                 "deploy_rng": next_rng,
-                "deploy_action_queue": jp.broadcast_to(reset_applied_action, (3, ROLLING_STUDENT_PPO_ACTION_SIZE_3D)),
+                "deploy_action_queue": jp.broadcast_to(reset_applied_action, (3, ppo_action_size)),
                 "deploy_applied_action": reset_applied_action,
+                **({"abduction_action_ctrl": jp.zeros((ROLLING_CONTROLLER_ACTION_SIZE_3D,), dtype=jp.float32)} if use_abduction else {}),
                 "student_initial_roll_potential": base_state.info["previous_roll_potential"],
                 "deploy_latency_steps": jax.random.choice(
                     latency_key, 3, p=latency_probabilities
@@ -476,18 +492,29 @@ def make_rolling_student_dr_env_3d(
                 anchor_action = student_anchor_policy(state.obs["state"])
                 anchor_mse = jp.mean(jp.square(raw_action - anchor_action))
             anchor_reward = -student_anchor_weight * anchor_mse
-            base_input = state.replace(
-                info={
-                    **state.info,
-                    "deploy_rng": next_rng,
-                    "deploy_action_queue": action_queue,
-                    "deploy_applied_action": applied_action,
-                }
-            )
-            base_state = self.base_env.step(base_input, applied_action)
-            controller_action = effective_action_to_controller_action_3d(
-                jp, raw_action
-            )
+            base_info = {
+                **state.info,
+                "deploy_rng": next_rng,
+                "deploy_action_queue": action_queue,
+                "deploy_applied_action": applied_action,
+            }
+            if use_abduction:
+                base_info["abduction_action_ctrl"] = jp.zeros(
+                    (ROLLING_CONTROLLER_ACTION_SIZE_3D,), dtype=jp.float32
+                ).at[abduction_indices].set(
+                    applied_action[abduction_indices] * abduction_action_scale
+                )
+                applied_hip_knee = controller_action_to_effective_action_3d(
+                    jp, applied_action
+                )
+                controller_action = raw_action
+            else:
+                applied_hip_knee = applied_action
+                controller_action = effective_action_to_controller_action_3d(
+                    jp, raw_action
+                )
+            base_input = state.replace(info=base_info)
+            base_state = self.base_env.step(base_input, applied_hip_knee)
             actor_history = self._actor_observation(
                 base_state,
                 state.info["actor_history"],

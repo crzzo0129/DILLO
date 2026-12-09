@@ -28,6 +28,7 @@ import time
 
 import numpy as np
 
+from dillo_mjx.config_3d import GEOMETRY_NAMES_3D, PHYSICS_PROFILE_NAMES_3D
 from dillo_mjx.config_stand_to_roll import (
     STAND_TO_ROLL_CURRICULUM_STAGES,
     StandToRollConfig,
@@ -141,6 +142,12 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=("bc",) + STAND_TO_ROLL_CURRICULUM_STAGES,
                         required=True)
+    parser.add_argument("--geometry", choices=GEOMETRY_NAMES_3D, default="rollingquad_2_abd10")
+    parser.add_argument("--physics-profile", choices=PHYSICS_PROFILE_NAMES_3D, default="cg20")
+    parser.add_argument("--post-capture-speed-limit", type=float, default=0.72,
+                        help="soft post-capture forward speed ceiling in m/s (zero penalty before capture)")
+    parser.add_argument("--overspeed-penalty", type=float, default=0.0,
+                        help="post-capture quadratic overspeed penalty weight")
     parser.add_argument("--out", type=Path, default=Path("results/mjx_3d_stand_to_roll"))
     parser.add_argument("--cem-data", type=Path, default=DEFAULT_CEM_DATA)
     parser.add_argument("--startup-data", type=Path,
@@ -187,6 +194,10 @@ def parse_args(argv=None):
         parser.error("--symmetry-reward must be finite and nonnegative")
     if not math.isfinite(args.symmetry_scale_rad) or args.symmetry_scale_rad <= 0:
         parser.error("--symmetry-scale-rad must be finite and positive")
+    if not math.isfinite(args.post_capture_speed_limit) or args.post_capture_speed_limit <= 0:
+        parser.error("--post-capture-speed-limit must be finite and positive")
+    if not math.isfinite(args.overspeed_penalty) or args.overspeed_penalty < 0:
+        parser.error("--overspeed-penalty must be finite and nonnegative")
     if args.symmetry_reward > 0 and args.stage == "bc":
         parser.error("--symmetry-reward applies to PPO stages only")
     if args.learning_rate is None:
@@ -252,7 +263,10 @@ def _train_bc(args, stage_out):
     import optax
     from brax.io import model as model_io
 
-    task = StandToRollConfig()
+    task = StandToRollConfig(
+        geometry=args.geometry,
+        physics_profile=args.physics_profile,
+    )
     center, scale = action_center_and_scale(task)
     model = mujoco.MjModel.from_xml_path(str(model_path_3d(task.geometry)))
     observations, targets = build_cem_bc_dataset(
@@ -687,7 +701,11 @@ def _train_ppo(args, stage_out):
 
 def _capture_task(args):
     # Capture dominates bounded short-roll reward. Keep actor/normalizer ABI.
-    return replace(stand_to_roll_curriculum_config(args.stage),
+    base = StandToRollConfig(
+        geometry=args.geometry,
+        physics_profile=args.physics_profile,
+    )
+    return replace(stand_to_roll_curriculum_config(args.stage, base=base),
                    torque_hard_limit_nm=3.0 if args.limit_torque else 0.0,
                    reward_torque_excess=0.0,
                    reward_lateral_before_capture=0.0,
@@ -697,6 +715,8 @@ def _capture_task(args):
                    reward_handoff_bonus=2.0 if args.limit_torque else 0.0,
                    reward_action_symmetry=args.symmetry_reward,
                    action_symmetry_scale_rad=args.symmetry_scale_rad,
+                   post_capture_speed_limit_m_s=args.post_capture_speed_limit,
+                   reward_post_capture_overspeed=args.overspeed_penalty,
                    load_diagnostics=args.limit_torque,
                    post_capture_turns=args.insurance_turns,
                    reward_capture_bonus=10.0, reward_roll_progress=0.1,

@@ -307,6 +307,8 @@ def make_stand_to_roll_env_3d(
                 "capture_abs_y_m": zero,
                 "capture_abs_vy_m_s": zero,
                 "capture_axis_error_rad": zero,
+                "capture_forward_speed_m_s": zero,
+                "reward_post_capture_overspeed": zero,
                 "reward_torque_base": zero,
                 "reward_torque_excess": zero,
                 "reward_handoff_y": zero,
@@ -633,6 +635,15 @@ def make_stand_to_roll_env_3d(
             excess_cost = jp.mean(jp.sum(jp.square(jp.maximum(
                 torque_abs / config.torque_soft_limit_nm - 1.0, 0.0)), axis=1))
             reward = reward - config.reward_torque_excess * excess_cost * config.control_timestep
+            overspeed = jp.maximum(forward_speed - config.post_capture_speed_limit_m_s, 0.0)
+            overspeed_penalty = (
+                config.reward_post_capture_overspeed
+                * captured.astype(jp.float32)
+                * (~failed).astype(jp.float32)
+                * jp.square(overspeed)
+                * config.control_timestep
+            )
+            reward = reward - overspeed_penalty
             history = push_rolling_deploy_frame_3d(
                 jp, state.info["history"], self._frame(data, action, obs_key)
             )
@@ -691,6 +702,8 @@ def make_stand_to_roll_env_3d(
                 "capture_abs_y_m": jp.where(newly_captured, jp.abs(data.qpos[1]), 0.0),
                 "capture_abs_vy_m_s": jp.where(newly_captured, jp.abs(data.qvel[1]), 0.0),
                 "capture_axis_error_rad": jp.where(newly_captured, axis_tilt, 0.0),
+                "capture_forward_speed_m_s": jp.where(newly_captured, forward_speed, 0.0),
+                "reward_post_capture_overspeed": -overspeed_penalty,
                 "reward_torque_base": -config.reward_torque * torque_cost,
                 "reward_torque_excess": -config.reward_torque_excess * excess_cost * config.control_timestep,
                 "captured": newly_captured.astype(jp.float32),

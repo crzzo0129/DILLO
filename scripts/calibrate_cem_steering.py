@@ -90,8 +90,9 @@ def rollout(job):
         active_amplitude = amplitude
         if schedule and step >= warmup_steps:
             active_amplitude = schedule[min((step-warmup_steps)//200, len(schedule)-1)][1]
-        for _ in range(20):
-            phase = float(advance_oscillator(np, spin, phase, .001, reference))
+        phys_dt = float(TASK.physics_timestep)
+        for _ in range(int(TASK.action_repeat)):
+            phase = float(advance_oscillator(np, spin, phase, phys_dt, reference))
             act = reference_action(np, phase, reference, compact_ctrl=planar,
                 action_scales=np.array([.8, 1.2]*2), joint_low=planar_low,
                 joint_high=planar_high, geometry=geometry)
@@ -102,7 +103,7 @@ def rollout(job):
             command = np.clip(raw, -1., 1.)
             data.ctrl[:] = rolling_target_ctrl_3d(np, compact, ids, command, scales, low, high)
             mujoco.mj_step(model, data)
-            spin += data.qvel[4] * .001
+            spin += data.qvel[4] * phys_dt
     values = np.asarray(rows)
     finite = bool(np.isfinite(values).all() and len(values) == control_steps+1)
     if not finite:
@@ -151,11 +152,19 @@ def run_jobs(jobs, path, workers):
 
 
 def main():
+    global TASK
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, default=Path('results/cem_steering_calibration_20260912'))
+    parser.add_argument('--geometry', default='rollingquad_2_abd10_no_self_collision')
+    parser.add_argument('--physics-profile', default='cg20')
     parser.add_argument('--workers', type=int, default=2)
     parser.add_argument('--stage', choices=['scan', 'fit', 'validate', 'baseline', 'switch', 'finalize'], default='scan')
     args = parser.parse_args()
+    TASK = physics_profile_3d(args.physics_profile, replace(
+        Rolling3DConfig(), geometry=args.geometry,
+        self_collision_enabled=False, reset_joint_noise_rad=0., reset_velocity_noise=0.,
+        disable_root_damping=True,
+    ))
     args.out.mkdir(parents=True, exist_ok=True)
     if args.stage == 'scan':
         amplitudes = np.array([-.08, -.06, -.045, -.03, -.02, -.01, 0., .01, .02, .03, .045, .06, .08])

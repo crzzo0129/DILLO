@@ -94,6 +94,8 @@ class StandToRollConfig:
     handoff_axis_scale_rad: float = 0.05
     reward_sustain: float = 1.0
     sustain_forward_speed_min_m_s: float = 0.02
+    post_capture_speed_limit_m_s: float = 0.72
+    reward_post_capture_overspeed: float = 0.0
 
     # Falling and low torso height are valid rolling behavior.
     terminate_root_z_max_m: float = 0.50
@@ -134,8 +136,12 @@ def stand_to_roll_curriculum_config(
 
 
 def validate_stand_to_roll_config(config: StandToRollConfig) -> None:
-    if config.reward_action_symmetry > 0 and config.geometry != "rollingquad_2_abd10":
-        raise ValueError("Action symmetry mapping is defined only for rollingquad_2_abd10")
+    if config.reward_action_symmetry > 0 and config.geometry not in (
+        "rollingquad_2_abd10",
+        "rollingquad_2_abd10_no_self_collision",
+        "rollingquad_2_abd10_convex",
+    ):
+        raise ValueError("Action symmetry mapping is defined only for abd10 rollingquad_2 geometries")
     if config.post_capture_turns not in (0, 1, 2):
         raise ValueError("post_capture_turns must be 0, 1 or 2")
     if not math.isfinite(config.torque_hard_limit_nm) or config.torque_hard_limit_nm < 0:
@@ -162,6 +168,7 @@ def validate_stand_to_roll_config(config: StandToRollConfig) -> None:
         (config.handoff_vy_scale_m_s, "handoff_vy_scale_m_s"),
         (config.handoff_axis_scale_rad, "handoff_axis_scale_rad"),
         (config.action_symmetry_scale_rad, "action_symmetry_scale_rad"),
+        (config.post_capture_speed_limit_m_s, "post_capture_speed_limit_m_s"),
         (config.observation_limit, "observation_limit"),
         (config.terminate_root_z_max_m, "terminate_root_z_max_m"),
         (config.terminate_lateral_m, "terminate_lateral_m"),

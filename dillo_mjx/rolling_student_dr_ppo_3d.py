@@ -70,8 +70,18 @@ def initialize_ppo_actor_from_student_3d(
     *,
     hidden_layers=(512, 256, 128),
     initial_std=0.05,
+    action_size=ROLLING_STUDENT_PPO_ACTION_SIZE_3D,
 ):
-    """Copy a deterministic 12-output Student into an 8-action PPO actor."""
+    """Copy a deterministic 12-output Student into an 8- or 12-action PPO actor."""
+
+    if action_size not in (
+        ROLLING_STUDENT_PPO_ACTION_SIZE_3D,
+        ROLLING_CONTROLLER_ACTION_SIZE_3D,
+    ):
+        raise ValueError(
+            f"action_size must be {ROLLING_STUDENT_PPO_ACTION_SIZE_3D} or "
+            f"{ROLLING_CONTROLLER_ACTION_SIZE_3D}, got {action_size}"
+        )
 
     ppo = _params_mapping(ppo_params)
     student = _params_mapping(student_params)
@@ -102,16 +112,21 @@ def initialize_ppo_actor_from_student_3d(
     )
     source_head = student[source_head_name]
     target_head = ppo[head_name]
-    indices = xp.asarray(ROLLING_EFFECTIVE_ACTION_INDICES_3D)
-    source_kernel = xp.take(source_head["kernel"], indices, axis=1)
-    source_bias = xp.take(source_head["bias"], indices, axis=0)
-    action_size = ROLLING_STUDENT_PPO_ACTION_SIZE_3D
+    if action_size == ROLLING_CONTROLLER_ACTION_SIZE_3D:
+        source_kernel = xp.asarray(source_head["kernel"])
+        source_bias = xp.asarray(source_head["bias"])
+    else:
+        indices = xp.asarray(ROLLING_EFFECTIVE_ACTION_INDICES_3D)
+        source_kernel = xp.take(source_head["kernel"], indices, axis=1)
+        source_bias = xp.take(source_head["bias"], indices, axis=0)
     if (
         target_head["kernel"].shape
         != (source_kernel.shape[0], 2 * action_size)
         or target_head["bias"].shape != (2 * action_size,)
     ):
-        raise ValueError("PPO actor must have an 8-location/8-scale tanh head")
+        raise ValueError(
+            f"PPO actor must have a {action_size}-location/{action_size}-scale tanh head"
+        )
     scale_logit = tanh_normal_scale_logit_3d(initial_std)
     result[head_name] = {
         **target_head,
@@ -129,7 +144,7 @@ def initialize_ppo_actor_from_student_3d(
 
 
 def expand_ppo_actor_to_controller_3d(xp, ppo_params):
-    """Convert an 8-action tanh-normal PPO actor to a 12-output actor tree."""
+    """Convert an 8- or 12-action tanh-normal PPO actor to a 12-output actor tree."""
 
     params = _params_mapping(ppo_params)
     dense_names = sorted(
@@ -140,22 +155,26 @@ def expand_ppo_actor_to_controller_3d(xp, ppo_params):
         raise ValueError("PPO actor has no hidden layers")
     head_name = dense_names[-1]
     head = params[head_name]
-    action_size = ROLLING_STUDENT_PPO_ACTION_SIZE_3D
-    if head["bias"].shape != (2 * action_size,):
-        raise ValueError("expected an 8-action tanh-normal PPO output head")
-    location_kernel = head["kernel"][:, :action_size]
-    location_bias = head["bias"][:action_size]
-    controller_kernel = xp.zeros(
-        (location_kernel.shape[0], 12), dtype=location_kernel.dtype
-    )
-    controller_bias = xp.zeros((12,), dtype=location_bias.dtype)
-    indices = xp.asarray(ROLLING_EFFECTIVE_ACTION_INDICES_3D)
-    if hasattr(controller_kernel, "at"):
-        controller_kernel = controller_kernel.at[:, indices].set(location_kernel)
-        controller_bias = controller_bias.at[indices].set(location_bias)
+    if head["bias"].shape == (2 * ROLLING_CONTROLLER_ACTION_SIZE_3D,):
+        controller_kernel = xp.asarray(head["kernel"][:, :ROLLING_CONTROLLER_ACTION_SIZE_3D])
+        controller_bias = xp.asarray(head["bias"][:ROLLING_CONTROLLER_ACTION_SIZE_3D])
+    elif head["bias"].shape == (2 * ROLLING_STUDENT_PPO_ACTION_SIZE_3D,):
+        action_size = ROLLING_STUDENT_PPO_ACTION_SIZE_3D
+        location_kernel = head["kernel"][:, :action_size]
+        location_bias = head["bias"][:action_size]
+        controller_kernel = xp.zeros(
+            (location_kernel.shape[0], 12), dtype=location_kernel.dtype
+        )
+        controller_bias = xp.zeros((12,), dtype=location_bias.dtype)
+        indices = xp.asarray(ROLLING_EFFECTIVE_ACTION_INDICES_3D)
+        if hasattr(controller_kernel, "at"):
+            controller_kernel = controller_kernel.at[:, indices].set(location_kernel)
+            controller_bias = controller_bias.at[indices].set(location_bias)
+        else:
+            controller_kernel[:, ROLLING_EFFECTIVE_ACTION_INDICES_3D] = location_kernel
+            controller_bias[list(ROLLING_EFFECTIVE_ACTION_INDICES_3D)] = location_bias
     else:
-        controller_kernel[:, ROLLING_EFFECTIVE_ACTION_INDICES_3D] = location_kernel
-        controller_bias[list(ROLLING_EFFECTIVE_ACTION_INDICES_3D)] = location_bias
+        raise ValueError("expected an 8- or 12-action tanh-normal PPO output head")
     result = {name: dict(value) for name, value in params.items()}
     result[head_name] = {
         **head,
@@ -177,15 +196,20 @@ def reset_ppo_actor_policy_std_3d(xp, ppo_params, *, initial_std: float):
         raise ValueError("PPO actor has no hidden layers")
     head_name = dense_names[-1]
     head = params[head_name]
-    action_size = ROLLING_STUDENT_PPO_ACTION_SIZE_3D
     kernel = head.get("kernel")
     bias = head.get("bias")
+    supported_sizes = (
+        ROLLING_STUDENT_PPO_ACTION_SIZE_3D,
+        ROLLING_CONTROLLER_ACTION_SIZE_3D,
+    )
+    bias_shape = getattr(bias, "shape", None)
+    action_size = bias_shape[0] // 2 if bias_shape in ((16,), (24,)) else -1
     if (
-        getattr(kernel, "ndim", None) != 2
+        action_size not in supported_sizes
+        or getattr(kernel, "ndim", None) != 2
         or kernel.shape[1] != 2 * action_size
-        or getattr(bias, "shape", None) != (2 * action_size,)
     ):
-        raise ValueError("expected an 8-action tanh-normal PPO output head")
+        raise ValueError("expected an 8- or 12-action tanh-normal PPO output head")
     location_kernel = kernel[:, :action_size]
     location_bias = bias[:action_size]
     scale_logit = tanh_normal_scale_logit_3d(initial_std)

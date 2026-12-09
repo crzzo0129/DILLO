@@ -2181,6 +2181,12 @@ def make_brax_env_3d(
                     self.joint_low,
                     self.joint_high,
                 )
+                if "abduction_action_ctrl" in state.info:
+                    current_target = jp.clip(
+                        current_target + state.info["abduction_action_ctrl"],
+                        self.mjx_model.actuator_ctrlrange[:, 0],
+                        self.mjx_model.actuator_ctrlrange[:, 1],
+                    )
                 # Deploy DR stores a fixed encoder-zero calibration error in
                 # actuator order.  It is added after the policy target is
                 # composed so even the four policy-locked abduction motors see

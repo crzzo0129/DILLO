@@ -64,8 +64,14 @@ def validate_contract(config, training, dense):
         "action_scale", "default_joint_pos", "joint_lower_limits", "joint_upper_limits")}
     if any(v.shape != (12,) for v in arrays.values()):
         raise ValueError("All joint metadata must contain 12 entries")
-    if not np.allclose(arrays["action_scale"], [0, 0.8, 1.2] * 4, rtol=0, atol=1e-6):
+    if (
+        arrays["action_scale"].shape != (12,)
+        or not np.allclose(arrays["action_scale"][[1, 2, 4, 5, 7, 8, 10, 11]], [0.8, 1.2] * 4, rtol=0, atol=1e-6)
+        or not np.allclose(arrays["action_scale"][[0, 3, 6, 9]], arrays["action_scale"][0], rtol=0, atol=1e-6)
+        or not (0.0 <= float(arrays["action_scale"][0]) <= 0.105)
+    ):
         raise ValueError("Unexpected effective motor command scales")
+    abd_scale = float(arrays["action_scale"][0])
     center, low, high = (arrays[k] for k in (
         "default_joint_pos", "joint_lower_limits", "joint_upper_limits"))
     if np.any(low >= high) or np.any(center < low) or np.any(center > high):
@@ -73,8 +79,8 @@ def validate_contract(config, training, dense):
     abd = [0, 3, 6, 9]
     if not np.allclose(center[abd], np.deg2rad([-10, -10, 10, 10]), atol=1e-6):
         raise ValueError("Expected front -10 / rear +10 degree abduction centers")
-    if np.any(dense[-1][1][:, abd]) or np.any(dense[-1][2][abd]):
-        raise ValueError("Abduction output columns must be exactly zero")
+    if abd_scale == 0.0 and (np.any(dense[-1][1][:, abd]) or np.any(dense[-1][2][abd])):
+        raise ValueError("Abduction output columns must be exactly zero when abduction action_scale is 0")
     for key in ("kp", "kd"):
         if not math.isfinite(float(config[key])) or float(config[key]) <= 0:
             raise ValueError(f"Invalid {key}")

@@ -1234,6 +1234,68 @@ class MJX3DContractTest(unittest.TestCase):
         self.assertEqual(cfg.solver_iterations, 12)
         self.assertEqual(cfg.solver_ls_iterations, 6)
 
+    def test_stand_to_roll_post_capture_overspeed_and_convex_contract(self) -> None:
+        from dillo_mjx.config_stand_to_roll import (
+            StandToRollConfig,
+            validate_stand_to_roll_config,
+        )
+
+        cfg = StandToRollConfig(
+            geometry="rollingquad_2_abd10_convex",
+            physics_profile="cg12_dt2",
+            reward_action_symmetry=0.05,
+            post_capture_speed_limit_m_s=0.72,
+            reward_post_capture_overspeed=2.0,
+        )
+        validate_stand_to_roll_config(cfg)
+
+    def test_dr_ppo_12_action_actor_roundtrip(self) -> None:
+        from dillo_mjx.rolling_student_dr_ppo_3d import (
+            expand_ppo_actor_to_controller_3d,
+            initialize_ppo_actor_from_student_3d,
+            reset_ppo_actor_policy_std_3d,
+        )
+
+        rng = np.random.default_rng(7)
+        student = {
+            "params": {
+                "hidden_0": {"kernel": rng.normal(size=(720, 512)).astype(np.float32), "bias": np.zeros((512,), dtype=np.float32)},
+                "hidden_1": {"kernel": rng.normal(size=(512, 256)).astype(np.float32), "bias": np.zeros((256,), dtype=np.float32)},
+                "hidden_2": {"kernel": rng.normal(size=(256, 128)).astype(np.float32), "bias": np.zeros((128,), dtype=np.float32)},
+                "location": {"kernel": rng.normal(size=(128, 12)).astype(np.float32), "bias": rng.normal(size=(12,)).astype(np.float32)},
+            }
+        }
+        ppo_init = {
+            "params": {
+                "hidden_0": {"kernel": np.zeros((720, 512), dtype=np.float32), "bias": np.zeros((512,), dtype=np.float32)},
+                "hidden_1": {"kernel": np.zeros((512, 256), dtype=np.float32), "bias": np.zeros((256,), dtype=np.float32)},
+                "hidden_2": {"kernel": np.zeros((256, 128), dtype=np.float32), "bias": np.zeros((128,), dtype=np.float32)},
+                "hidden_3": {"kernel": np.zeros((128, 24), dtype=np.float32), "bias": np.zeros((24,), dtype=np.float32)},
+            }
+        }
+        initialized = initialize_ppo_actor_from_student_3d(
+            np, ppo_init, student, action_size=12, initial_std=0.05
+        )
+        reset_std = reset_ppo_actor_policy_std_3d(np, initialized, initial_std=0.03)
+        expanded = expand_ppo_actor_to_controller_3d(np, reset_std)
+        np.testing.assert_allclose(
+            expanded["params"]["hidden_3"]["kernel"],
+            student["params"]["location"]["kernel"],
+        )
+        np.testing.assert_allclose(
+            expanded["params"]["hidden_3"]["bias"],
+            student["params"]["location"]["bias"],
+        )
+
+    def test_transition_cg12_dt2_profile_preserves_50hz(self) -> None:
+        from dillo_mjx.config_transition_3d import transition_physics_profile_3d
+
+        cfg = transition_physics_profile_3d("cg12_dt2")
+        self.assertEqual(cfg.physics_profile, "cg12_dt2")
+        self.assertAlmostEqual(cfg.physics_timestep, 0.002, places=9)
+        self.assertEqual(cfg.action_repeat, 10)
+        self.assertEqual(cfg.solver_name, "cg")
+
 
 if __name__ == "__main__":
     unittest.main()
