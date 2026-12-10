@@ -306,6 +306,12 @@ def run_single_trial(task_args: dict) -> dict:
     repeat = max(1, round(CONTROL_DT_S / float(model.opt.timestep)))
     phys_dt = float(model.opt.timestep)
 
+    # Optional: commanded-velocity schedule [(t_start_s, vx, vy, wz), ...] and
+    # trajectory recording (every N control ticks) for offline replay/rendering.
+    cmd_schedule = [tuple(map(float, row)) for row in task_args.get("cmd_schedule") or []]
+    record_every = int(task_args.get("record_every", 0))
+    traj: dict[str, list] = {"t": [], "qpos": [], "cmd": [], "vx": [], "heading_deg": []}
+
     failed = False
     fail_reason = ""
     entered_terrain = False
@@ -317,6 +323,11 @@ def run_single_trial(task_args: dict) -> dict:
     feature_samples = []
 
     for tick in range(steps):
+        if cmd_schedule:
+            t_now = tick * CONTROL_DT_S
+            for t_start, vx_c, vy_c, wz_c in cmd_schedule:
+                if t_now >= t_start:
+                    cmd = np.array([vx_c, vy_c, wz_c], dtype=np.float32)
         R = data.xmat[torso].reshape(3, 3)
         gyro = torso_gyro(model, data, torso)
         frame = np.zeros(36, dtype=np.float32)
@@ -353,6 +364,19 @@ def run_single_trial(task_args: dict) -> dict:
         y = float(data.qpos[1])
         x = float(data.qpos[0])
         max_abs_y = max(max_abs_y, abs(y))
+        if record_every > 0 and tick % record_every == 0:
+            if mode == "walk":
+                hdg = math.atan2(float(R[1, 0]), float(R[0, 0]))
+                vx_rec = float((R.T @ data.qvel[:3])[0])
+            else:
+                axis_r = R[:, 1]
+                hdg = math.atan2(-float(axis_r[0]), float(axis_r[1]))
+                vx_rec = math.cos(hdg) * float(data.qvel[0]) + math.sin(hdg) * float(data.qvel[1])
+            traj["t"].append(float(data.time))
+            traj["qpos"].append(data.qpos.astype(np.float32).tolist())
+            traj["cmd"].append([float(c) for c in cmd])
+            traj["vx"].append(vx_rec)
+            traj["heading_deg"].append(math.degrees(hdg))
 
         if x >= active_x_threshold:
             if not entered_terrain:
@@ -418,6 +442,7 @@ def run_single_trial(task_args: dict) -> dict:
         "max_abs_y_m": max_abs_y,
         "torque_sq_per_m": torque_sq_int / max(terrain_dist, 0.10) if entered_terrain else 0.0,
         **agg_features,
+        **({"trajectory": traj, "fail_time_s": final_time} if record_every > 0 else {}),
     }
 
 

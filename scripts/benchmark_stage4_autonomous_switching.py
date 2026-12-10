@@ -224,6 +224,8 @@ def run_stage4_trial(task_args: dict) -> dict:
     r2s_curl_ticks = 0
     r2s_curl_start_q = compact_q.copy()
     det: dict = {}
+    record_every = int(task_args.get("record_every", 0))
+    traj: dict[str, list] = {"t": [], "qpos": [], "mode": [], "det": []}
 
     for tick in range(max_ticks):
         R = data.xmat[torso].reshape(3, 3)
@@ -527,6 +529,14 @@ def run_stage4_trial(task_args: dict) -> dict:
                 failed = True
                 fail_reason = "roll_tip"
                 break
+        if record_every > 0 and tick % record_every == 0:
+            traj["t"].append(float(data.time))
+            traj["qpos"].append(data.qpos.astype(np.float32).tolist())
+            traj["mode"].append(mode)
+            traj["det"].append({
+                k: float(v) for k, v in det.items()
+                if isinstance(v, (bool, int, float, np.floating, np.integer))
+            })
 
     dist = max(0.0, float(data.qpos[0]) - START_X_M)
     elapsed = max(float(data.time), 1e-4)
@@ -544,6 +554,7 @@ def run_stage4_trial(task_args: dict) -> dict:
         "max_abs_y_m": max_abs_y,
         "num_switches": len(switches),
         "switches": switches,
+        **({"trajectory": traj} if record_every > 0 else {}),
     }
 
 
