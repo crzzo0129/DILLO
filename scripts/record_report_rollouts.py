@@ -89,6 +89,7 @@ def main(argv=None):
     ap.add_argument("--out", type=Path, default=ROOT / "results/report_rollouts")
     ap.add_argument("--workers", type=int, default=32)
     ap.add_argument("--stage4-seeds", type=int, default=8)
+    ap.add_argument("--only", nargs="*", default=None, help="run only these job names")
     args = ap.parse_args(argv)
     for k, p in P.items():
         if not p.exists():
@@ -109,6 +110,8 @@ def main(argv=None):
     for track in ("roll_first", "walk_first"):
         for s in range(args.stage4_seeds):
             jobs.append(stage4_job(track, 400 + s))
+    if args.only:
+        jobs = [j for j in jobs if j[1] in set(args.only)]
 
     args.out.mkdir(parents=True, exist_ok=True)
     index = []
@@ -124,7 +127,7 @@ def main(argv=None):
             summary["frames"] = len(traj["t"]) if traj else 0
             index.append({"name": name, **summary})
             print(json.dumps(index[-1]), flush=True)
-    (args.out / "index.json").write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
+    (args.out / ("index.json" if not args.only else "index_partial.json")).write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -396,6 +396,8 @@ def run_single_trial(task_args: dict) -> dict:
             failed = True
             fail_reason = "lateral"
             break
+        # Height checks above local ground (downhill slopes start on an elevated plateau).
+        z = z - float(surface_height(np, np.array([x, y], dtype=np.float32), model.hfield_data, cfg_spawn))
         if mode == "walk":
             tilt = math.acos(float(np.clip(R[2, 2], -1.0, 1.0)))
             if z < 0.09 or z > 0.55 or tilt > 1.0:
