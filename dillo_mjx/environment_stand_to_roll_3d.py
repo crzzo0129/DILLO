@@ -281,6 +281,13 @@ def make_stand_to_roll_env_3d(
             body_y = self._body_rotation(data)[:, 1]
             return jp.arccos(jp.clip(jp.abs(body_y[1]), 0.0, 1.0))
 
+        def _rolling_axis_heading(self, data):
+            body_y = self._body_rotation(data)[:, 1]
+            return jp.arctan2(-body_y[0], body_y[1])
+
+        def _world_yaw_rate(self, data):
+            return data.cvel[self.torso_body_id, 2]
+
         def _zero_metrics(self, distance, alpha, root_z):
             zero = jp.zeros((), dtype=jp.float32)
             return {
@@ -307,6 +314,8 @@ def make_stand_to_roll_env_3d(
                 "capture_abs_y_m": zero,
                 "capture_abs_vy_m_s": zero,
                 "capture_axis_error_rad": zero,
+                "capture_heading_error_rad": zero,
+                "final_heading_error_rad": zero,
                 "capture_forward_speed_m_s": zero,
                 "reward_post_capture_overspeed": zero,
                 "reward_torque_base": zero,
@@ -315,6 +324,8 @@ def make_stand_to_roll_env_3d(
                 "reward_handoff_vy": zero,
                 "reward_handoff_axis": zero,
                 "reward_handoff_bonus": zero,
+                "reward_heading_drift": zero,
+                "reward_yaw_rate": zero,
                 "reward_action_symmetry": zero,
                 "pre_capture_duration_s": zero,
                 "action_asymmetry_square_integral": zero,
@@ -337,8 +348,18 @@ def make_stand_to_roll_env_3d(
             }
 
         def reset(self, rng):
-            alpha_key, joint_key, velocity_key, obs_key, next_rng, bank_key, mix_key = jax.random.split(
-                jax.random.fold_in(rng, self.seed), 7
+            (
+                alpha_key,
+                joint_key,
+                trot_key,
+                velocity_key,
+                vx_key,
+                obs_key,
+                next_rng,
+                bank_key,
+                mix_key,
+            ) = jax.random.split(
+                jax.random.fold_in(rng, self.seed), 9
             )
             alpha = jax.random.uniform(
                 alpha_key,
@@ -355,6 +376,23 @@ def make_stand_to_roll_env_3d(
                 minval=-config.reset_joint_noise_rad,
                 maxval=config.reset_joint_noise_rad,
             )
+            if config.reset_trot_split_rad > 0.0:
+                trot_split = alpha * jax.random.uniform(
+                    trot_key,
+                    (),
+                    minval=-config.reset_trot_split_rad,
+                    maxval=config.reset_trot_split_rad,
+                )
+                trot_pattern = jp.asarray(
+                    (
+                        0.0, 0.65, 1.0,
+                        0.0, -0.65, -1.0,
+                        0.0, -0.65, -1.0,
+                        0.0, 0.65, 1.0,
+                    ),
+                    dtype=jp.float32,
+                )
+                joint_noise = joint_noise + trot_split * trot_pattern
             joints = jp.clip(
                 qpos[self.controller_qpos_indices] + joint_noise,
                 self.joint_low,
@@ -367,6 +405,17 @@ def make_stand_to_roll_env_3d(
                 minval=-config.reset_velocity_noise_rad_s,
                 maxval=config.reset_velocity_noise_rad_s,
             )
+            if (
+                config.reset_forward_velocity_min_m_s != 0.0
+                or config.reset_forward_velocity_max_m_s != 0.0
+            ):
+                vx_extra = alpha * jax.random.uniform(
+                    vx_key,
+                    (),
+                    minval=config.reset_forward_velocity_min_m_s,
+                    maxval=config.reset_forward_velocity_max_m_s,
+                )
+                qvel = qvel.at[0].add(vx_extra)
             snapshot = jp.asarray(False)
             zero_action = jp.zeros((12,), dtype=jp.float32)
             saved_history = initial_rolling_deploy_history_3d(jp)
@@ -410,6 +459,7 @@ def make_stand_to_roll_env_3d(
                 "history": history,
                 "last_action": zero_action,
                 "initial_root_x": data.qpos[0],
+                "initial_heading": self._rolling_axis_heading(data),
                 "previous_roll_potential": jp.zeros(()),
                 "cumulative_rotation": jp.zeros(()),
                 "previous_cem_distance": distance,
@@ -515,15 +565,32 @@ def make_stand_to_roll_env_3d(
             compact_progress = (
                 state.info["previous_compact_distance"] - compact_distance
             )
+            if config.physical_roll_capture_enabled:
+                compact_progress = jp.where(
+                    state.info["captured"], 0.0, compact_progress
+                )
 
-            axis_tilt = self._axis_tilt(data)
+            body_rot = self._body_rotation(data)
+            axle_elev = jp.arcsin(jp.clip(jp.abs(body_rot[2, 1]), 0.0, 1.0))
+            body_wy = (body_rot.T @ data.cvel[self.torso_body_id, :3])[1]
+            axis_tilt = axle_elev if config.bounded_v6_penalties else self._axis_tilt(data)
             failed = ((~finite) | self._forbidden_contact(data)
                       | (data.qpos[2] > config.terminate_root_z_max_m)
                       | (jp.abs(data.qpos[1]) > config.terminate_lateral_m)
                       | (axis_tilt > config.terminate_axis_tilt_rad))
 
             near = distance < config.capture_d_threshold
-            forward = data.qvel[4] > config.capture_omega_min_rad_s
+            if config.physical_roll_capture_enabled:
+                phys_near = (
+                    (roll_potential >= 0.85 * jp.pi)
+                    & (body_wy >= 3.5)
+                    & (axle_elev <= 0.28)
+                    & (compact_distance <= 0.55)
+                )
+                near = near | phys_near
+                forward = body_wy > config.capture_omega_min_rad_s
+            else:
+                forward = data.qvel[4] > config.capture_omega_min_rad_s
             sustain_count = jp.where(
                 near & forward & (~failed),
                 state.info["capture_sustain_count"] + 1,
@@ -593,19 +660,82 @@ def make_stand_to_roll_env_3d(
                 * (~state.info["captured"]).astype(jp.float32)
                 * lateral_cost * config.control_timestep)
             sustain_reward = config.reward_sustain * sustain_seconds
-            # Include the capture step; subsequent insurance steps use only
-            # the existing lateral penalty. Scales are independent of failure limits.
+            current_heading = self._rolling_axis_heading(data)
+            heading_delta = current_heading - state.info["initial_heading"]
+            heading_error = jp.arctan2(
+                jp.sin(heading_delta), jp.cos(heading_delta)
+            )
+            world_yaw_rate = self._world_yaw_rate(data)
             handoff_dt = (~state.info["captured"]).astype(jp.float32) * config.control_timestep
-            handoff_y_penalty = handoff_dt * config.reward_handoff_y * jp.square(
-                data.qpos[1] / config.handoff_y_scale_m)
-            handoff_vy_penalty = handoff_dt * config.reward_handoff_vy * jp.square(
-                data.qvel[1] / config.handoff_vy_scale_m_s)
-            handoff_axis_penalty = handoff_dt * config.reward_handoff_axis * jp.square(
-                axis_tilt / config.handoff_axis_scale_rad)
+            if config.bounded_v6_penalties:
+                heading_cost = 1.0 - jp.exp(
+                    -jp.square(heading_error / config.heading_drift_scale_rad)
+                )
+                yaw_rate_cost = 1.0 - jp.exp(
+                    -jp.square(world_yaw_rate / config.yaw_rate_scale_rad_s)
+                )
+                handoff_y_penalty = (
+                    handoff_dt
+                    * config.reward_handoff_y
+                    * (1.0 - jp.exp(-jp.square(data.qpos[1] / config.handoff_y_scale_m)))
+                )
+                handoff_vy_penalty = (
+                    handoff_dt
+                    * config.reward_handoff_vy
+                    * (1.0 - jp.exp(-jp.square(data.qvel[1] / config.handoff_vy_scale_m_s)))
+                )
+                handoff_axis_penalty = (
+                    handoff_dt
+                    * config.reward_handoff_axis
+                    * (1.0 - jp.exp(-jp.square(axle_elev / config.handoff_axis_scale_rad)))
+                )
+                handoff_error = (
+                    jp.square(heading_error / config.heading_drift_scale_rad)
+                    + jp.square(data.qpos[1] / config.handoff_y_scale_m)
+                    + jp.square(axle_elev / config.handoff_axis_scale_rad)
+                ) / 3.0
+            else:
+                heading_cost = 2.0 * (
+                    jp.sqrt(
+                        1.0
+                        + jp.square(
+                            heading_error / config.heading_drift_scale_rad
+                        )
+                    )
+                    - 1.0
+                )
+                yaw_rate_cost = 2.0 * (
+                    jp.sqrt(
+                        1.0
+                        + jp.square(
+                            world_yaw_rate / config.yaw_rate_scale_rad_s
+                        )
+                    )
+                    - 1.0
+                )
+                handoff_y_penalty = handoff_dt * config.reward_handoff_y * jp.square(
+                    data.qpos[1] / config.handoff_y_scale_m)
+                handoff_vy_penalty = handoff_dt * config.reward_handoff_vy * jp.square(
+                    data.qvel[1] / config.handoff_vy_scale_m_s)
+                handoff_axis_penalty = handoff_dt * config.reward_handoff_axis * jp.square(
+                    axis_tilt / config.handoff_axis_scale_rad)
+                handoff_error = (jp.square(data.qpos[1] / config.handoff_y_scale_m)
+                                 + jp.square(data.qvel[1] / config.handoff_vy_scale_m_s)
+                                 + jp.square(axis_tilt / config.handoff_axis_scale_rad)) / 3.0
+            heading_drift_penalty = (
+                config.reward_heading_drift
+                * (~failed).astype(jp.float32)
+                * heading_cost
+                * config.control_timestep
+            )
+            yaw_rate_penalty = (
+                config.reward_yaw_rate
+                * (~failed).astype(jp.float32)
+                * yaw_rate_cost
+                * config.control_timestep
+            )
+            reward = reward - heading_drift_penalty - yaw_rate_penalty
             reward = reward - handoff_y_penalty - handoff_vy_penalty - handoff_axis_penalty
-            handoff_error = (jp.square(data.qpos[1] / config.handoff_y_scale_m)
-                             + jp.square(data.qvel[1] / config.handoff_vy_scale_m_s)
-                             + jp.square(axis_tilt / config.handoff_axis_scale_rad)) / 3.0
             handoff_bonus = jp.where(newly_captured,
                 config.reward_handoff_bonus * jp.exp(-handoff_error), 0.0)
             reward = reward + handoff_bonus
@@ -688,6 +818,8 @@ def make_stand_to_roll_env_3d(
                 "reward_handoff_vy": -handoff_vy_penalty,
                 "reward_handoff_axis": -handoff_axis_penalty,
                 "reward_handoff_bonus": handoff_bonus,
+                "reward_heading_drift": -heading_drift_penalty,
+                "reward_yaw_rate": -yaw_rate_penalty,
                 "reward_action_symmetry": symmetry_reward,
                 "pre_capture_duration_s": symmetry_dt,
                 "action_asymmetry_square_integral": asymmetry_squared * symmetry_dt,
@@ -702,6 +834,8 @@ def make_stand_to_roll_env_3d(
                 "capture_abs_y_m": jp.where(newly_captured, jp.abs(data.qpos[1]), 0.0),
                 "capture_abs_vy_m_s": jp.where(newly_captured, jp.abs(data.qvel[1]), 0.0),
                 "capture_axis_error_rad": jp.where(newly_captured, axis_tilt, 0.0),
+                "capture_heading_error_rad": jp.where(newly_captured, jp.abs(heading_error), 0.0),
+                "final_heading_error_rad": jp.where(done > 0, jp.abs(heading_error), 0.0),
                 "capture_forward_speed_m_s": jp.where(newly_captured, forward_speed, 0.0),
                 "reward_post_capture_overspeed": -overspeed_penalty,
                 "reward_torque_base": -config.reward_torque * torque_cost,

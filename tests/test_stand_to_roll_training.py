@@ -153,6 +153,24 @@ class CEMBehaviorCloningDatasetTest(unittest.TestCase):
             result["params"]["hidden_3"]["bias"][:12], np.arange(12)
         )
 
+    def test_symmetric_v6_recipe_sets_mirror_heading_and_adaptive_kl(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ckpt = Path(directory) / "prev"
+            ckpt.mkdir()
+            args = parse_args([
+                "--stage", "full_stand",
+                "--geometry", "rollingquad_2_abd10_convex",
+                "--restore-checkpoint", str(ckpt),
+                "--symmetric-v6-recipe",
+                "--dry-run",
+            ])
+        self.assertAlmostEqual(args.mirror_weight, 0.15)
+        self.assertAlmostEqual(args.heading_drift_weight, 1.2)
+        self.assertAlmostEqual(args.yaw_rate_weight, 0.6)
+        self.assertAlmostEqual(args.hard_torque_limit_nm, 3.0)
+        self.assertEqual(args.learning_rate_schedule, "adaptive_kl")
+        self.assertEqual(tuple(args.reset_vx_range), (-0.02, 0.16))
+
 
 if __name__ == "__main__":
     unittest.main()

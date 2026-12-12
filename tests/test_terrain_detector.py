@@ -174,3 +174,100 @@ def test_learned_terrain_estimator_v2_signed_slope_roundtrip(tmp_path):
         out = est.update(hist, scale, mode="roll", cmd_vx=0.55)
     assert out["flat_confirmed"]
     assert abs(out["pred_signed_slope_deg"] - (-6.0)) < 0.1
+
+
+def test_learned_terrain_estimator_v3_dual_head_discrete_slope_and_rough(tmp_path):
+    import json
+    from scripts.train_terrain_estimator import derive_discrete_labels
+
+    r_lbl, s_lbl = derive_discrete_labels(
+        np.array([2.0, 12.0, 28.0], dtype=np.float32),
+        np.array([-5.5, 0.2, 6.0], dtype=np.float32),
+    )
+    np.testing.assert_array_equal(r_lbl, [0, -1, 1])
+    np.testing.assert_array_equal(s_lbl, [0, 1, 2])
+
+    w0 = np.zeros((723, 128), dtype=np.float32)
+    b0 = np.zeros((128,), dtype=np.float32)
+    w1 = np.zeros((128, 64), dtype=np.float32)
+    b1 = np.zeros((64,), dtype=np.float32)
+    w2 = np.zeros((64, 4), dtype=np.float32)
+
+    # Smooth downhill: logit_rough=-4 (smooth), slope logits=[+4, -2, -2] (downhill)
+    b2_down = np.array([-4.0, 4.0, -2.0, -2.0], dtype=np.float32)
+    doc = {
+        "schema": "terrain_estimator_mlp_v3",
+        "input_dim": 723,
+        "mean": np.zeros(723, dtype=np.float32).tolist(),
+        "std": np.ones(723, dtype=np.float32).tolist(),
+        "clip": 10.0,
+        "layers": [
+            {"name": "hidden_0", "activation": "elu", "kernel": w0.tolist(), "bias": b0.tolist()},
+            {"name": "hidden_1", "activation": "elu", "kernel": w1.tolist(), "bias": b1.tolist()},
+            {"name": "head", "activation": "linear", "kernel": w2.tolist(), "bias": b2_down.tolist()},
+        ],
+    }
+    p_down = tmp_path / "est_v3_down.json"
+    p_down.write_text(json.dumps(doc), encoding="utf-8")
+    est_down = LearnedTerrainEstimator(p_down, rough_confirm_steps=2, flat_confirm_steps=2, slope_confirm_steps=2)
+    hist = _make_history(roll_rate=4.2)
+    scale = np.full(12, 0.8, dtype=np.float32)
+    for _ in range(3):
+        out = est_down.update(hist, scale, mode="roll", cmd_vx=0.55)
+    assert out["slope_class"] == "downhill"
+    assert out["downhill_confirmed"]
+    assert not out["uphill_confirmed"]
+    assert out["flat_confirmed"]
+    assert not out["rough_confirmed"]
+
+    # Smooth uphill: logit_rough=-4 (smooth), slope logits=[-2, -2, +4] (uphill -> triggers walk!)
+    doc["layers"][2]["bias"] = [-4.0, -2.0, -2.0, 4.0]
+    p_up = tmp_path / "est_v3_up.json"
+    p_up.write_text(json.dumps(doc), encoding="utf-8")
+    est_up = LearnedTerrainEstimator(p_up, rough_confirm_steps=2, flat_confirm_steps=2, slope_confirm_steps=2)
+    for _ in range(3):
+        out_up = est_up.update(hist, scale, mode="roll", cmd_vx=0.55)
+    assert out_up["slope_class"] == "uphill"
+    assert out_up["uphill_confirmed"]
+    assert out_up["rough_confirmed"]
+    assert out_up["trigger_source"] == "roll_uphill"
+
+
+def test_mode_switch_fsm_symmetric_settle_before_roll():
+    fsm = ModeSwitchStateMachine(
+        initial_state="WALK",
+        dwell_s=0.04,
+        settle_before_roll=True,
+        settle_min_s=0.06,
+        settle_timeout_s=0.40,
+    )
+    flat = {"flat_confirmed": True, "rough_confirmed": False}
+    out = fsm.step(flat, cmd_vx=0.45, dt_s=0.02)
+    assert out["state"] == "WALK"
+    out = fsm.step(flat, cmd_vx=0.45, dt_s=0.02)
+    assert out["state"] == "SETTLE_FOR_ROLL"
+    assert out["applied_vx"] == 0.0
+
+    # Still moving fast / asymmetric trot stance -> stays in SETTLE_FOR_ROLL
+    for _ in range(4):
+        out = fsm.step(
+            flat,
+            cmd_vx=0.45,
+            dt_s=0.02,
+            est_speed_m_s=0.32,
+            est_wz_rad_s=0.05,
+            lr_joint_asym_rad=0.28,
+        )
+        assert out["state"] == "SETTLE_FOR_ROLL"
+
+    # Symmetric 4-foot settled stance -> transitions cleanly to STAND_TO_ROLL
+    out = fsm.step(
+        flat,
+        cmd_vx=0.45,
+        dt_s=0.02,
+        est_speed_m_s=0.04,
+        est_wz_rad_s=0.03,
+        lr_joint_asym_rad=0.05,
+    )
+    assert out["state"] == "STAND_TO_ROLL"
+    assert out["transition_event"] == "SETTLE_FOR_ROLL->STAND_TO_ROLL"

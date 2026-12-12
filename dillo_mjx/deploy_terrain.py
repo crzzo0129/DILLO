@@ -19,7 +19,11 @@ class RoughTerrainConfig:
     grid_size: int = 161
     min_height_m: float = 0.005    # total valley-to-peak height, not +/- height
     max_height_m: float = 0.015
+    rough_max_height_m: float = 0.0  # optional separate cap when max_height_m covers slopes
     flat_probability: float = 0.40
+    slope_max_deg: float = 0.0     # optional omnidirectional ramp max angle (deg)
+    slope_probability: float = 0.0 # fraction of non-flat envs with an inclined plane
+    slope_span_m: float = 3.5      # half-span of linear ramp from origin (m)
     spawn_radius_m: float = 0.45
     transition_m: float = 0.35
     edge_margin_m: float = 0.50
@@ -30,14 +34,20 @@ class RoughTerrainConfig:
     def validate(self):
         for name in ("half_size_m", "min_height_m", "max_height_m",
                      "spawn_radius_m", "transition_m", "edge_margin_m",
-                     "base_depth_m"):
+                     "base_depth_m", "slope_span_m"):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"terrain {name} must be finite and positive")
+        if not math.isfinite(self.rough_max_height_m) or self.rough_max_height_m < 0:
+            raise ValueError("terrain rough_max_height_m must be finite and nonnegative")
+        if not math.isfinite(self.slope_max_deg) or self.slope_max_deg < 0 or self.slope_max_deg > 30.0:
+            raise ValueError("terrain slope_max_deg must be in [0, 30]")
         if self.min_height_m > self.max_height_m:
             raise ValueError("terrain min height exceeds max height")
         if not 0.0 <= self.flat_probability <= 1.0:
             raise ValueError("terrain flat probability must be in [0, 1]")
+        if not 0.0 <= self.slope_probability <= 1.0:
+            raise ValueError("terrain slope probability must be in [0, 1]")
         if self.grid_size < 3 or self.grid_size % 2 != 1:
             raise ValueError("terrain grid size must be odd and >= 3")
         if (not isinstance(self.collision_hull_vertices, int)
@@ -135,12 +145,46 @@ def terrain_data(xp, noise, height_m, config):
     return (normalized * gate * edge * (height_m / config.max_height_m)).reshape(-1)
 
 
+def composite_terrain_data(xp, noise, rough_height_m, slope_deg, azimuth_rad, config):
+    """Build normalized heightfield with optional omnidirectional ramp + 2-D roughness.
+
+    When ``config.slope_max_deg > 0``, the flat spawn pad sits on a mid-height
+    plateau ``0.5 * config.max_height_m`` so that any azimuth in ``[0, 2*pi)``
+    produces continuous uphill, downhill, and cross-slope gradients without
+    clipping below zero.
+    """
+    if config.slope_max_deg <= 0.0:
+        return terrain_data(xp, noise, rough_height_m, config)
+    smooth = (xp.roll(noise, 1, axis=0) + 2.0 * noise
+              + xp.roll(noise, -1, axis=0)) / 4.0
+    smooth = (xp.roll(smooth, 1, axis=1) + 2.0 * smooth
+              + xp.roll(smooth, -1, axis=1)) / 4.0
+    normalized = (smooth - xp.min(smooth)) / xp.maximum(
+        xp.max(smooth) - xp.min(smooth), 1e-6) - 0.5
+    axis = xp.linspace(-config.half_size_m, config.half_size_m, config.grid_size)
+    xx, yy = xp.meshgrid(axis, axis, indexing="xy")
+    radius = xp.sqrt(xx * xx + yy * yy)
+    gate = xp.clip((radius - config.spawn_radius_m) / config.transition_m, 0., 1.)
+    gate = gate * gate * (3.0 - 2.0 * gate)
+    edge = xp.clip((config.half_size_m - xp.maximum(xp.abs(xx), xp.abs(yy)))
+                   / config.edge_margin_m, 0., 1.)
+    edge = edge * edge * (3.0 - 2.0 * edge)
+
+    u = xx * xp.cos(azimuth_rad) + yy * xp.sin(azimuth_rad)
+    u_clamped = xp.clip(u, -config.slope_span_m, config.slope_span_m)
+    tan_slope = xp.tan(slope_deg * (math.pi / 180.0))
+    z_pad = 0.50 * config.max_height_m
+    z_m = z_pad + gate * edge * (tan_slope * u_clamped + normalized * rough_height_m)
+    return xp.clip(z_m / config.max_height_m, 0.0, 1.0).reshape(-1)
+
+
 def reference_terrain_data(config):
     """Deterministic rough field for unwrapped evaluation/video rendering."""
     config.validate()
     noise = np.random.default_rng(config.seed).uniform(
         size=(config.grid_size, config.grid_size)).astype(np.float32)
-    return terrain_data(np, noise, config.max_height_m, config).astype(np.float32)
+    rough_h = config.rough_max_height_m if config.rough_max_height_m > 0.0 else config.max_height_m
+    return composite_terrain_data(np, noise, rough_h, 0.0, 0.0, config).astype(np.float32)
 
 
 def surface_height(xp, xy, data, config):

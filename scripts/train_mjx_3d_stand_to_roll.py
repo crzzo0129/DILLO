@@ -127,7 +127,8 @@ def _print_eval(title, metrics, *, training=False):
         return "--" if number is None or captured <= 0 else f"{number / captured:.3f}"
     print(f"  Handoff   |y| {at_capture('capture_abs_y_m')} m | "
           f"|vy| {at_capture('capture_abs_vy_m_s')} m/s | "
-          f"axis {at_capture('capture_axis_error_rad')} rad (captured episodes)")
+          f"axis {at_capture('capture_axis_error_rad')} rad | "
+          f"|hdg| {at_capture('capture_heading_error_rad')} rad (captured episodes)")
     if training:
         def stat(key, fmt):
             number = metrics.get(key)
@@ -163,6 +164,42 @@ def parse_args(argv=None):
     parser.add_argument("--insurance-turns", type=int, choices=(1, 2), default=1,
                         help="End successfully after this many net turns following capture")
     parser.add_argument("--limit-torque", action="store_true", help="3 Nm cap with guarded handoff-quality fine-tuning; no excess torque penalty")
+    parser.add_argument("--hard-torque-limit-nm", type=float, default=0.0,
+                        help="enforce hardware actuator torque cap (e.g. 3.0 Nm) during curriculum training without fine-tuning abort guards")
+    parser.add_argument("--mirror-weight", type=float, default=0.0,
+                        help="12-DoF L/R Actor mirror equivariance loss weight (e.g. 0.25)")
+    parser.add_argument("--heading-drift-weight", type=float, default=0.0,
+                        help="per-second signed rolling-axis heading conservation penalty weight")
+    parser.add_argument("--heading-drift-scale-rad", type=float, default=0.06,
+                        help="tolerance scale for signed rolling-axis heading error in rad (~3.4 deg)")
+    parser.add_argument("--yaw-rate-weight", type=float, default=0.0,
+                        help="per-second world yaw-rate damping penalty weight")
+    parser.add_argument("--yaw-rate-scale-rad-s", type=float, default=0.25,
+                        help="tolerance scale for world yaw rate in rad/s")
+    parser.add_argument("--handoff-y-weight", type=float, default=0.0,
+                        help="pre-capture lateral displacement penalty weight")
+    parser.add_argument("--handoff-vy-weight", type=float, default=0.0,
+                        help="pre-capture lateral velocity penalty weight")
+    parser.add_argument("--handoff-axis-weight", type=float, default=0.0,
+                        help="pre-capture rolling-axis tilt penalty weight")
+    parser.add_argument("--handoff-bonus-weight", type=float, default=None,
+                        help="one-shot straight-handoff quality bonus at capture")
+    parser.add_argument("--reset-vx-range", type=float, nargs=2, default=(0.0, 0.0),
+                        metavar=("MIN_VX", "MAX_VX"),
+                        help="optional post-walk settled forward velocity perturbation range in m/s")
+    parser.add_argument("--reset-trot-split-rad", type=float, default=0.0,
+                        help="optional post-walk diagonal trot split-stance amplitude in rad")
+    parser.add_argument("--learning-rate-schedule", choices=("none", "adaptive_kl"), default="none",
+                        help="optional Brax adaptive KL learning-rate control")
+    parser.add_argument("--desired-kl", type=float, default=0.008)
+    parser.add_argument("--min-learning-rate", type=float, default=1.0e-6)
+    parser.add_argument("--max-learning-rate", type=float, default=None)
+    parser.add_argument("--clipping-epsilon", type=float, default=None,
+                        help="PPO surrogate clipping epsilon (e.g. 0.10)")
+    parser.add_argument("--symmetric-v6-recipe", action="store_true",
+                        help="apply Stand->Roll V6 symmetric heading-preserving curriculum defaults")
+    parser.add_argument("--critic-only", action="store_true",
+                        help="freeze actor parameters (stop_gradient) to warm up value function on BC actor")
     parser.add_argument("--symmetry-reward", type=float, default=0.0,
                         help="Maximum per-second reward for matching left/right target angles before capture; try 0.05")
     parser.add_argument("--symmetry-scale-rad", type=float, default=0.01,
@@ -189,7 +226,66 @@ def parse_args(argv=None):
     parser.add_argument("--memory-fraction", type=float, default=0.85)
     parser.add_argument("--mujoco-gl", default="disable")
     parser.add_argument("--dry-run", action="store_true")
+    raw_argv = list(argv) if argv is not None else None
+    def _flag_set(flag: str) -> bool:
+        import sys as _sys
+        tokens = raw_argv if raw_argv is not None else _sys.argv[1:]
+        return any(tok == flag or tok.startswith(flag + "=") for tok in tokens)
+
     args = parser.parse_args(argv)
+    if args.symmetric_v6_recipe and args.stage != "bc":
+        if not _flag_set("--hard-torque-limit-nm"):
+            args.hard_torque_limit_nm = 3.0
+        if not _flag_set("--mirror-weight"):
+            args.mirror_weight = 0.15
+        if not _flag_set("--symmetry-reward"):
+            args.symmetry_reward = 0.15
+        if not _flag_set("--symmetry-scale-rad"):
+            args.symmetry_scale_rad = 0.04
+        if not _flag_set("--heading-drift-weight"):
+            args.heading_drift_weight = 1.2
+        if not _flag_set("--heading-drift-scale-rad"):
+            args.heading_drift_scale_rad = 0.08
+        if not _flag_set("--yaw-rate-weight"):
+            args.yaw_rate_weight = 0.6
+        if not _flag_set("--yaw-rate-scale-rad-s"):
+            args.yaw_rate_scale_rad_s = 0.30
+        if not _flag_set("--handoff-y-weight"):
+            args.handoff_y_weight = 0.4
+        if not _flag_set("--handoff-vy-weight"):
+            args.handoff_vy_weight = 0.3
+        if not _flag_set("--handoff-axis-weight"):
+            args.handoff_axis_weight = 0.5
+        if args.handoff_bonus_weight is None:
+            args.handoff_bonus_weight = 4.0
+        if not _flag_set("--post-capture-speed-limit"):
+            args.post_capture_speed_limit = 0.78
+        if not _flag_set("--overspeed-penalty"):
+            args.overspeed_penalty = 1.5
+        if not _flag_set("--learning-rate-schedule"):
+            args.learning_rate_schedule = "none" if args.critic_only else "adaptive_kl"
+        if not _flag_set("--desired-kl"):
+            args.desired_kl = 0.005
+        if args.learning_rate is None:
+            args.learning_rate = 3.0e-4 if args.critic_only else 1.0e-5
+        if args.max_learning_rate is None:
+            args.max_learning_rate = 3.0e-4 if args.critic_only else 2.5e-5
+        if args.clipping_epsilon is None:
+            args.clipping_epsilon = 0.06
+        if not _flag_set("--updates-per-batch"):
+            args.updates_per_batch = 2 if args.critic_only else 1
+        if not _flag_set("--initial-policy-std"):
+            args.initial_policy_std = 0.03
+        if not _flag_set("--max-kl"):
+            args.max_kl = 2.5
+        if args.stage in ("semi_stand", "full_stand") and not _flag_set("--reset-vx-range"):
+            args.reset_vx_range = (-0.02, 0.16)
+        if not _flag_set("--reset-trot-split-rad"):
+            args.reset_trot_split_rad = {
+                "crouch": 0.10,
+                "semi_stand": 0.28,
+                "full_stand": 0.48,
+            }.get(args.stage, 0.0)
     if not math.isfinite(args.symmetry_reward) or args.symmetry_reward < 0:
         parser.error("--symmetry-reward must be finite and nonnegative")
     if not math.isfinite(args.symmetry_scale_rad) or args.symmetry_scale_rad <= 0:
@@ -223,7 +319,7 @@ def parse_args(argv=None):
         parser.error("PPO stages require --bc-params for the fixed normalizer")
     if args.eval_only and (args.stage == "bc" or args.restore_checkpoint is not None):
         parser.error("--eval-only evaluates BC at a PPO stage without --restore-checkpoint")
-    direct_start = args.static_curriculum and args.stage == "slightly_open"
+    direct_start = (args.static_curriculum or args.symmetric_v6_recipe) and args.stage == "slightly_open"
     if args.stage not in ("bc", "rolling_orbit") and args.restore_checkpoint is None and not args.eval_only and not direct_start:
         parser.error("stages after rolling_orbit must restore the preceding PPO checkpoint")
     if args.stage == "rolling_orbit" and args.restore_checkpoint is not None:
@@ -514,6 +610,17 @@ def _train_ppo(args, stage_out):
                 networks,
                 policy_network=replace(networks.policy_network, init=init),
             )
+        if args.critic_only:
+            orig_apply = networks.policy_network.apply
+
+            def frozen_apply(normalizer, params, observation):
+                params = jax.tree_util.tree_map(jax.lax.stop_gradient, params)
+                return orig_apply(normalizer, params, observation)
+
+            networks = replace(
+                networks,
+                policy_network=replace(networks.policy_network, apply=frozen_apply),
+            )
         return networks
 
     preset = dict(PRESETS[args.preset])
@@ -611,32 +718,55 @@ def _train_ppo(args, stage_out):
         if "restore_checkpoint_path" not in train_parameters:
             raise RuntimeError("installed Brax PPO cannot restore curriculum checkpoints")
         kwargs["restore_checkpoint_path"] = str(args.restore_checkpoint.resolve())
+    if args.clipping_epsilon is not None and "clipping_epsilon" in train_parameters:
+        kwargs["clipping_epsilon"] = float(args.clipping_epsilon)
+    if args.learning_rate_schedule == "adaptive_kl":
+        max_lr = args.max_learning_rate if args.max_learning_rate is not None else args.learning_rate * 2.0
+        for k, v in (
+            ("learning_rate_schedule", "ADAPTIVE_KL"),
+            ("desired_kl", float(args.desired_kl)),
+            ("learning_rate_schedule_min_lr", float(args.min_learning_rate)),
+            ("learning_rate_schedule_max_lr", float(max_lr)),
+        ):
+            if k in train_parameters:
+                kwargs[k] = v
 
+    from brax.training.agents.ppo import losses as ppo_losses
+    from dillo_mjx.walking_deploy_v2 import actor_mirror_consistency_scope
+
+    _, action_scale_vec = action_center_and_scale(task)
     started = time.perf_counter()
-    _, params, final_metrics = ppo.train(
-        environment=train_env,
-        eval_env=eval_env,
-        num_timesteps=preset["steps"],
-        episode_length=task.episode_length,
-        action_repeat=1,
-        num_envs=preset["envs"],
-        num_eval_envs=preset["eval_envs"],
-        num_evals=preset["num_evals"],
-        learning_rate=args.learning_rate,
-        entropy_cost=args.entropy_cost,
-        discounting=args.discounting,
-        reward_scaling=1.0,
-        unroll_length=args.unroll_length,
-        batch_size=preset["batch_size"],
-        num_minibatches=preset["num_minibatches"],
-        num_updates_per_batch=args.updates_per_batch,
-        normalize_observations=False,
-        deterministic_eval=True,
-        network_factory=network_factory,
-        seed=args.seed,
-        progress_fn=progress,
-        **kwargs,
-    )
+    with actor_mirror_consistency_scope(
+        ppo_losses,
+        weight=0.0 if args.critic_only else float(args.mirror_weight),
+        array_module=jp,
+        stop_gradient=jax.lax.stop_gradient,
+        action_scale=jp.asarray(action_scale_vec, dtype=jp.float32),
+    ):
+        _, params, final_metrics = ppo.train(
+            environment=train_env,
+            eval_env=eval_env,
+            num_timesteps=preset["steps"],
+            episode_length=task.episode_length,
+            action_repeat=1,
+            num_envs=preset["envs"],
+            num_eval_envs=preset["eval_envs"],
+            num_evals=preset["num_evals"],
+            learning_rate=args.learning_rate,
+            entropy_cost=args.entropy_cost,
+            discounting=args.discounting,
+            reward_scaling=1.0,
+            unroll_length=args.unroll_length,
+            batch_size=preset["batch_size"],
+            num_minibatches=preset["num_minibatches"],
+            num_updates_per_batch=args.updates_per_batch,
+            normalize_observations=False,
+            deterministic_eval=True,
+            network_factory=network_factory,
+            seed=args.seed,
+            progress_fn=progress,
+            **kwargs,
+        )
     model_io.save_params(stage_out / "params_final", params)
     clean_metrics = {name: float(value) for name, value in (final_metrics or {}).items()}
     capture_rate = clean_metrics.get("eval/episode_captured", 0.0)
@@ -644,9 +774,12 @@ def _train_ppo(args, stage_out):
     def selection_key(row):
         capture = row.get("eval/episode_captured", 0.0)
         capture_time = row.get("eval/episode_capture_time_s", 0.0) / max(capture, 1e-12)
-        if args.limit_torque:
+        hdg_err = row.get("eval/episode_capture_heading_error_rad", 0.0) / max(capture, 1e-12)
+        if args.limit_torque or args.symmetric_v6_recipe or args.heading_drift_weight > 0:
             quality = row.get("eval/episode_reward_handoff_bonus", 0.0) / max(capture, 1e-12)
-            return (capture, row.get("eval/episode_insurance_success", 0.0), quality,
+            return (capture, row.get("eval/episode_insurance_success", 0.0),
+                    -hdg_err if capture > 0 else -math.inf,
+                    quality,
                     -capture_time if capture > 0 else -math.inf)
         return (capture, row.get("eval/episode_insurance_success", 0.0),
                 -capture_time if capture > 0 else -math.inf)
@@ -705,24 +838,49 @@ def _capture_task(args):
         geometry=args.geometry,
         physics_profile=args.physics_profile,
     )
+    torque_cap = (
+        3.0
+        if args.limit_torque
+        else float(args.hard_torque_limit_nm)
+    )
+    handoff_bonus = (
+        float(args.handoff_bonus_weight)
+        if args.handoff_bonus_weight is not None
+        else (2.0 if args.limit_torque else 0.0)
+    )
     return replace(stand_to_roll_curriculum_config(args.stage, base=base),
-                   torque_hard_limit_nm=3.0 if args.limit_torque else 0.0,
+                   torque_hard_limit_nm=torque_cap,
+                   physical_roll_capture_enabled=bool(args.symmetric_v6_recipe),
+                   bounded_v6_penalties=bool(args.symmetric_v6_recipe),
+                   handoff_axis_scale_rad=0.15 if args.symmetric_v6_recipe else 0.05,
                    reward_torque_excess=0.0,
                    reward_lateral_before_capture=0.0,
-                   reward_handoff_y=0.0,
-                   reward_handoff_vy=0.0,
-                   reward_handoff_axis=0.0,
-                   reward_handoff_bonus=2.0 if args.limit_torque else 0.0,
+                   reward_handoff_y=float(args.handoff_y_weight),
+                   reward_handoff_vy=float(args.handoff_vy_weight),
+                   reward_handoff_axis=float(args.handoff_axis_weight),
+                   reward_handoff_bonus=handoff_bonus,
+                   reward_heading_drift=float(args.heading_drift_weight),
+                   heading_drift_scale_rad=float(args.heading_drift_scale_rad),
+                   reward_yaw_rate=float(args.yaw_rate_weight),
+                   yaw_rate_scale_rad_s=float(args.yaw_rate_scale_rad_s),
+                   reset_forward_velocity_min_m_s=float(args.reset_vx_range[0]),
+                   reset_forward_velocity_max_m_s=float(args.reset_vx_range[1]),
+                   reset_trot_split_rad=float(args.reset_trot_split_rad),
                    reward_action_symmetry=args.symmetry_reward,
                    action_symmetry_scale_rad=args.symmetry_scale_rad,
                    post_capture_speed_limit_m_s=args.post_capture_speed_limit,
                    reward_post_capture_overspeed=args.overspeed_penalty,
                    load_diagnostics=args.limit_torque,
                    post_capture_turns=args.insurance_turns,
-                   reward_capture_bonus=10.0, reward_roll_progress=0.1,
+                   reward_capture_bonus=10.0,
+                   reward_insurance_bonus=4.0 if args.symmetric_v6_recipe else 2.0,
+                   reward_compact_progress=2.5 if args.symmetric_v6_recipe else 0.20,
+                   reward_roll_progress=1.2 if args.symmetric_v6_recipe else 0.1,
                    reward_cem_progress=0.25, reward_cem_orbit=0.0,
-                   reward_sustain=0.0, reward_wait_capture=0.1,
-                   reward_lateral=0.5, terminate_lateral_m=2.0)
+                   reward_sustain=0.0,
+                   reward_wait_capture=0.05 if args.symmetric_v6_recipe else 0.1,
+                   reward_lateral=1.0 if args.symmetric_v6_recipe else 0.5,
+                   terminate_lateral_m=0.80 if args.symmetric_v6_recipe else 2.0)
 
 
 def main(argv=None):

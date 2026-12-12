@@ -96,8 +96,8 @@ from dillo_mjx.deploy_gait import init_hip_rom, sample_command, update_hip_rom
 from dillo_mjx.deploy_symmetry import audit_front_back_mapping, audit_left_right_mapping, with_front_back_symmetry
 from dillo_mjx.deploy_cycle_gait import METRICS as CYCLE_METRICS, init_cycle_gait, update_cycle_gait
 from dillo_mjx.deploy_terrain import (
-    RoughTerrainConfig, inject_heightfield, limit_collision_hulls, reference_terrain_data,
-    surface_height, terrain_data, write_height_preview,
+    RoughTerrainConfig, composite_terrain_data, inject_heightfield, limit_collision_hulls,
+    reference_terrain_data, surface_height, terrain_data, write_height_preview,
 )
 from dillo_mjx.walking_ppo_core import (
     DEFAULT_POSE, CTRL_LO, CTRL_HI, ACTION_SCALE, LEGS,
@@ -156,6 +156,19 @@ SERVO_KD = 0.1
 # Deploy-specific weights: stronger motion and contact regularization.
 JVEL_W = 0.0004
 RATE_W = 0.10
+ACCEL_W = 0.0                 # second-order physical action jerk penalty
+QDD_W = 0.0                   # second-order physical joint-angle acceleration penalty (damps 6.7 Hz KP/M resonance)
+SHORT_AIR_W = 0.0             # penalty for rapid-tap touchdowns (< SHORT_AIR_MIN_S)
+SHORT_AIR_MIN_S = 0.13
+STUCK_STANCE_W = 0.0          # continuous penalty when feet stay glued past STUCK_STANCE_MAX_S while moving
+STUCK_STANCE_MAX_S = 0.32
+STUCK_STANCE_RESET_CLEARANCE = 0.008  # require >= 8 mm real foot lift (not 1 mm shiver) to reset stance timer
+NONNEGATIVE_AIR_REWARD = False
+OMNI_LIN_PROGRESS_W = 0.0
+OMNI_ANG_PROGRESS_W = 0.0
+COMMAND_ALIGNED_LIFT = False  # gate foot lift reward by directed forward swing velocity
+CYCLE_MIN_S = 0.20
+CYCLE_MIN_SWING_S = 0.06
 # Contact slip alone misses a swing foot skimming just above the contact
 # threshold, so use both contact slip and a smooth near-ground scuff cost.
 SLIP_W = 0.50
@@ -338,14 +351,27 @@ def enable_deploy_dr():
     JSON_OUT = "rollingquad_2_deploy_robust_dr_policy.json"
 
 
-def enable_deploy_terrain(max_height=None):
+def enable_deploy_terrain(max_height=None, slope_max_deg=0.0, slope_probability=0.0):
     """Run after enable_deploy_dr so terrain outputs cannot overwrite flat runs."""
     global TERRAIN, TERRAIN_CONFIG, SAVE, VID_DIR, CKPT_DIR, JSON_OUT
     global NUM_ENVS, BATCH_SIZE
     TERRAIN = True
     NUM_ENVS, BATCH_SIZE = 1024, 64
-    if max_height is not None:
-        TERRAIN_CONFIG = replace(TERRAIN_CONFIG, max_height_m=max_height)
+    rough_h = TERRAIN_CONFIG.max_height_m if max_height is None else float(max_height)
+    slope_deg = float(slope_max_deg)
+    if slope_deg > 0.0:
+        import math as _math
+        span_h = 2.4 * (TERRAIN_CONFIG.slope_span_m * _math.tan(_math.radians(slope_deg)) + rough_h + 0.05)
+        total_max_h = max(rough_h, span_h)
+        TERRAIN_CONFIG = replace(
+            TERRAIN_CONFIG,
+            max_height_m=total_max_h,
+            rough_max_height_m=rough_h,
+            slope_max_deg=slope_deg,
+            slope_probability=float(slope_probability),
+        )
+    elif max_height is not None:
+        TERRAIN_CONFIG = replace(TERRAIN_CONFIG, max_height_m=rough_h)
     TERRAIN_CONFIG.validate()
     prefix = "rollingquad_2_deploy_terrain" + ("_dr" if DEPLOY_DR else "")
     SAVE = prefix + "_policy.bin"
@@ -396,15 +422,33 @@ def randomize_deploy_system(sys, rng):
         @jax.vmap
         def sample_field(key):
             key = jax.random.fold_in(key, TERRAIN_CONFIG.seed)
-            kn, kh, kf = jax.random.split(key, 3)
+            kn, kh, kf, ks_prob, ks_mag, ka, km = jax.random.split(key, 7)
             noise = jax.random.uniform(
                 kn, (TERRAIN_CONFIG.grid_size, TERRAIN_CONFIG.grid_size))
+            rough_cap = (TERRAIN_CONFIG.rough_max_height_m
+                         if TERRAIN_CONFIG.rough_max_height_m > 0.0
+                         else TERRAIN_CONFIG.max_height_m)
             height = jax.random.uniform(
                 kh, (), minval=TERRAIN_CONFIG.min_height_m,
-                maxval=TERRAIN_CONFIG.max_height_m)
+                maxval=rough_cap)
             flat = jax.random.uniform(kf) < TERRAIN_CONFIG.flat_probability
-            return terrain_data(jp, noise, jp.where(flat, 0.0, height),
-                                TERRAIN_CONFIG)
+            if TERRAIN_CONFIG.slope_max_deg <= 0.0:
+                return terrain_data(jp, noise, jp.where(flat, 0.0, height),
+                                    TERRAIN_CONFIG)
+            has_slope = (~flat) & (jax.random.uniform(ks_prob) < TERRAIN_CONFIG.slope_probability)
+            # When sloped, 60% smooth slope and 40% rough+slope composite
+            has_rough = (~flat) & ((~has_slope) | (jax.random.uniform(km) < 0.40))
+            slope_deg = jp.where(
+                has_slope,
+                jax.random.uniform(ks_mag, (), minval=min(2.5, TERRAIN_CONFIG.slope_max_deg),
+                                   maxval=TERRAIN_CONFIG.slope_max_deg),
+                0.0,
+            )
+            azimuth = jax.random.uniform(ka, (), minval=0.0, maxval=2.0 * jp.pi)
+            return composite_terrain_data(
+                jp, noise, jp.where(has_rough, height, 0.0),
+                slope_deg, azimuth, TERRAIN_CONFIG,
+            )
 
         randomized = randomized.tree_replace({"hfield_data": sample_field(rng)})
         in_axes = in_axes.tree_replace({"hfield_data": 0})
@@ -569,6 +613,9 @@ class DeployEnv(PipelineEnv):
             "rng": rng,
             "command": self._sample_command(k_cmd),
             "last_act": jp.zeros(12),
+            "prev_last_act": jp.zeros(12),
+            "last_q": joints,
+            "prev_last_q": joints,
             "action_queue": jp.zeros((ACTION_QUEUE_LEN, 12)),
             "applied_action": jp.zeros(12),
             "latency_steps": jp.where(
@@ -589,6 +636,7 @@ class DeployEnv(PipelineEnv):
                     maxval=ENCODER_FIXED_BIAS_RAD),
                 jp.zeros(12)),
             "air_time": jp.zeros(4),
+            "stance_time": jp.zeros(4),
             "last_contact": jp.zeros(4, dtype=bool),
             "step": jp.int32(0),
             "hist": hist,
@@ -604,7 +652,8 @@ class DeployEnv(PipelineEnv):
                 self._foot_body_x(ps, ps.site_xpos[self._foot_site]), info["command"]))
         info["hist"] = self._push(hist, self._frame(ps, info))
         metrics = {k: jp.zeros(()) for k in
-                   ("track_lin", "track_ang", "air", "slip", "scuff",
+                   ("track_lin", "track_ang", "air", "short_air", "stuck_stance", "omni_progress", "action_accel", "joint_accel",
+                    "slip", "scuff",
                     "clearance", "lift", "diag_action", "diag_contact",
                     "hip_rom_penalty", "hip_rom_target", "hip_rom_front",
                     "hip_rom_rear", "hip_rom_valid_fraction", "hip_rom_cycles",
@@ -659,9 +708,34 @@ class DeployEnv(PipelineEnv):
         foot_vxy2 = jp.sum(jp.square(foot_vel[:, :2]), axis=1)
         swing = (~contact_filt).astype(jp.float32)
         first_contact = (info["air_time"] > 0.0) & contact_filt
-        r_air = AIR_TIME_W * jp.sum(
-            (info["air_time"] - AIR_TIME_TARGET) * first_contact) * moving
+        if NONNEGATIVE_AIR_REWARD:
+            air_credit = jp.clip(
+                (info["air_time"] - 0.06)
+                / jp.maximum(AIR_TIME_TARGET - 0.06, 0.05),
+                0.0,
+                1.25,
+            ) * jp.exp(
+                -jp.square(jp.maximum(info["air_time"] - 0.30, 0.0) / 0.10)
+            )
+            r_air = AIR_TIME_W * jp.sum(air_credit * first_contact) * moving
+        else:
+            r_air = AIR_TIME_W * jp.sum(
+                (info["air_time"] - AIR_TIME_TARGET) * first_contact) * moving
+        short_air_deficit = jp.maximum(
+            SHORT_AIR_MIN_S - info["air_time"], 0.0
+        ) / jp.maximum(SHORT_AIR_MIN_S, 1.0e-4)
+        p_short_air = SHORT_AIR_W * jp.sum(
+            jp.square(short_air_deficit) * first_contact
+        ) * moving
         air_time = (info["air_time"] + self.dt) * ~contact_filt
+        stance_grounded = foot_clearance < STUCK_STANCE_RESET_CLEARANCE
+        stance_time = (info["stance_time"] + self.dt) * stance_grounded
+        stance_excess = jp.clip(
+            (stance_time - STUCK_STANCE_MAX_S) / 0.25, 0.0, 1.5
+        )
+        p_stuck_stance = (
+            STUCK_STANCE_W * jp.sum(jp.square(stance_excess)) * moving
+        )
 
         # Core locomotion rewards follow walk3d; deploy adds the gait-shaping
         # penalties below to reduce foot drag and improve straight-line trot
@@ -670,6 +744,24 @@ class DeployEnv(PipelineEnv):
             -jp.sum(jp.square(cmd[:2] - lin_b[:2])) / TRACK_SIGMA)
         r_ang = TRACK_ANG_W * jp.exp(
             -jp.square(cmd[2] - ang_b[2]) / TRACK_SIGMA)
+        cmd_xy_norm = jp.linalg.norm(cmd[:2])
+        cmd_xy_dir = cmd[:2] / jp.maximum(cmd_xy_norm, 1.0e-5)
+        v_along_cmd = jp.sum(lin_b[:2] * cmd_xy_dir)
+        r_omni_lin = OMNI_LIN_PROGRESS_W * jp.where(
+            cmd_xy_norm > 0.05,
+            jp.clip(v_along_cmd / jp.maximum(cmd_xy_norm, 0.12), -0.5, 1.0),
+            0.0,
+        )
+        r_omni_ang = OMNI_ANG_PROGRESS_W * jp.where(
+            jp.abs(cmd[2]) > 0.05,
+            jp.clip(
+                (ang_b[2] * jp.sign(cmd[2])) / jp.maximum(jp.abs(cmd[2]), 0.15),
+                -0.5,
+                1.0,
+            ),
+            0.0,
+        )
+        r_omni = r_omni_lin + r_omni_ang
 
         p_orient = ORIENT_W * jp.sum(jp.square(up[:2]))
         p_linz = LIN_Z_W * jp.square(lin_b[2])
@@ -678,6 +770,26 @@ class DeployEnv(PipelineEnv):
         p_torque = TORQUE_W * jp.sum(jp.square(ps.qfrc_actuator[6:]))
         p_jvel = JVEL_W * jp.sum(jp.square(ps.qd[self._joint_dof]))
         p_rate = RATE_W * jp.sum(jp.square(action - info["last_act"]))
+        p_accel = jp.minimum(
+            ACCEL_W
+            * jp.sum(
+                jp.square(
+                    (action - 2.0 * info["last_act"] + info["prev_last_act"])
+                    * ACTION_SCALE
+                )
+            ),
+            1.00,
+        )
+        q_curr = ps.q[self._joint_qpos]
+        p_qdd = jp.minimum(
+            QDD_W
+            * jp.sum(
+                jp.square(
+                    q_curr - 2.0 * info["last_q"] + info["prev_last_q"]
+                )
+            ),
+            1.80,
+        )
         p_slip = SLIP_W * jp.sum(foot_vxy2 * contact)
 
         # Penalise fast swing-foot motion close to the floor, including the
@@ -699,8 +811,33 @@ class DeployEnv(PipelineEnv):
         excess_height = jp.maximum(foot_clearance - CLEARANCE_TARGET, 0.0)
         lift_quality = jp.square(lift_height_fraction) * jp.exp(
             -jp.square(excess_height / FOOT_LIFT_SIGMA))
-        swing_motion = jp.clip(
-            jp.sqrt(foot_vxy2) / FOOT_LIFT_SPEED, 0.0, 1.0)
+        if COMMAND_ALIGNED_LIFT:
+            cmd_world_lin = math.rotate(
+                jp.array([cmd[0], cmd[1], 0.0]), ps.x.rot[0]
+            )[:2]
+            cmd_lin_norm = jp.linalg.norm(cmd_world_lin)
+            lin_dir = cmd_world_lin / jp.maximum(cmd_lin_norm, 1.0e-5)
+            # Tangential world velocity direction for pure in-place yaw turns
+            rel_xy = foot_pos[:, :2] - ps.x.pos[0, :2]
+            tang_dir = jp.stack((-rel_xy[:, 1], rel_xy[:, 0]), axis=-1)
+            tang_dir = tang_dir / jp.maximum(
+                jp.linalg.norm(tang_dir, axis=-1, keepdims=True), 1.0e-5
+            ) * jp.sign(cmd[2])
+            directed_foot_speed = jp.where(
+                cmd_lin_norm > 0.05,
+                jp.sum(foot_vel[:, :2] * lin_dir[None, :], axis=-1),
+                jp.where(
+                    jp.abs(cmd[2]) > 0.05,
+                    jp.sum(foot_vel[:, :2] * tang_dir, axis=-1),
+                    0.0,
+                ),
+            )
+            swing_motion = jp.clip(
+                directed_foot_speed / FOOT_LIFT_SPEED, 0.0, 1.0
+            )
+        else:
+            swing_motion = jp.clip(
+                jp.sqrt(foot_vxy2) / FOOT_LIFT_SPEED, 0.0, 1.0)
         r_lift = FOOT_LIFT_W * jp.minimum(
             jp.sum(lift_quality * swing_motion * swing), 2.0) * moving
 
@@ -734,7 +871,8 @@ class DeployEnv(PipelineEnv):
             foot_x = self._foot_body_x(ps, foot_pos)
             cycle_state, cycle_metrics = update_cycle_gait(
                 jp, info, hip, foot_x, cmd, contact_filt, foot_clearance, lin_b[0], self.dt,
-                phase_weight=TROT_PHASE_W, balance_weight=CYCLE_BALANCE_W)
+                phase_weight=TROT_PHASE_W, balance_weight=CYCLE_BALANCE_W,
+                min_cycle_s=CYCLE_MIN_S, min_swing_s=CYCLE_MIN_SWING_S)
 
         bad = (
             (~jp.all(jp.isfinite(ps.q)))
@@ -747,16 +885,20 @@ class DeployEnv(PipelineEnv):
         done = ((base_clearance < Z_MIN) | (up[2] < UP_MIN)
                 | bad | terrain_boundary).astype(jp.float32)
 
-        reward = (ALIVE_W + r_lin + r_ang + r_air + r_lift
+        reward = (ALIVE_W + r_lin + r_ang + r_omni + r_air + r_lift
                   + cycle_metrics["trot_phase_reward"] - cycle_metrics["cycle_balance_penalty"]
                   - p_orient - p_linz - p_angxy - p_height
-                  - p_torque - p_jvel - p_rate
+                  - p_torque - p_jvel - p_rate - p_accel - p_qdd - p_short_air - p_stuck_stance
                   - p_slip - p_scuff - p_clearance
                   - p_diag_action - p_diag_contact - p_pose
                   - hip_metrics["hip_rom_penalty"]
                   - TERM_W * done)
         reward = jp.where(bad | (~jp.isfinite(reward)), -TERM_W, reward)
-        reward = jp.clip(reward, -5.0, 10.0)
+        reward = jp.clip(
+            reward,
+            jp.minimum(-5.0, -TERM_W - 10.0),
+            jp.maximum(12.0, ALIVE_W + 12.0),
+        )
 
         step_i = info["step"] + 1
         resample = (step_i % self._cmd_steps) == 0
@@ -772,10 +914,14 @@ class DeployEnv(PipelineEnv):
             info.update({key: jp.where(reset_hip, cycle_reset[key], value)
                          for key, value in cycle_state.items()})
         info["rng"] = rng
+        info["prev_last_act"] = info["last_act"]
         info["last_act"] = action
+        info["prev_last_q"] = jp.where(done > 0.0, DEFAULT_POSE, info["last_q"])
+        info["last_q"] = jp.where(done > 0.0, DEFAULT_POSE, q_curr)
         info["action_queue"] = action_queue
         info["applied_action"] = applied_action
         info["air_time"] = air_time * (1.0 - done)
+        info["stance_time"] = jp.where(reset_hip, jp.zeros(4), stance_time) * (1.0 - done)
         info["last_contact"] = contact
         info["step"] = step_i
         info["hist"] = self._push(info["hist"], self._frame(ps, info))
@@ -785,6 +931,8 @@ class DeployEnv(PipelineEnv):
         metrics.update(cycle_metrics)
         metrics.update({
             "track_lin": r_lin, "track_ang": r_ang, "air": r_air,
+            "short_air": p_short_air, "stuck_stance": p_stuck_stance, "omni_progress": r_omni,
+            "action_accel": p_accel, "joint_accel": p_qdd,
             "slip": p_slip, "scuff": p_scuff,
             "clearance": p_clearance, "lift": r_lift,
             "diag_action": p_diag_action,

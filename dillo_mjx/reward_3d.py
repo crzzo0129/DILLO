@@ -15,6 +15,7 @@ REWARD_3D_TERM_NAMES = (
     "lateral_drift",
     "yaw_rate",
     "yaw_rate_command",
+    "yaw_rate_command_cost",
     "yaw",
     "lateral_velocity_cost",
     "lateral_drift_cost",
@@ -54,6 +55,11 @@ class Rolling3DRewardConfig:
     yaw_rate_sigma_rad_s: float = 0.30
     yaw_rate_command: float = 0.0
     yaw_rate_command_sigma_rad_s: float = 0.05
+    yaw_rate_command_huber: float = 0.0
+    yaw_rate_command_huber_clip: float = 6.0
+    use_smoothed_yaw_rate: bool = False
+    turning_camber_per_rad_s: float = 0.0
+    turning_max_camber_rad: float = 0.26
     yaw: float = 0.5
     yaw_sigma_rad: float = 0.10
     lateral_velocity_cost: float = 0.0
@@ -204,6 +210,23 @@ def reward_terms_3d(xp, config: Rolling3DRewardConfig, inputs):
         config.overspeed_huber_multiplier,
         1.0,
     )
+    tracked_yaw_rate = (
+        inputs.get("smoothed_yaw_rate", inputs["rolling_axis_heading_rate"])
+        if config.use_smoothed_yaw_rate
+        else inputs["rolling_axis_heading_rate"]
+    )
+    yaw_rate_command_error = tracked_yaw_rate - inputs["yaw_rate_command"]
+    if config.turning_camber_per_rad_s > 0.0:
+        axis_tilt_mag = xp.sqrt(xp.maximum(inputs["axis_tilt_squared"], 0.0))
+        allow_camber = turning * xp.minimum(
+            config.turning_max_camber_rad,
+            config.turning_camber_per_rad_s * xp.abs(inputs["yaw_rate_command"]),
+        )
+        effective_axis_tilt_squared = xp.square(
+            xp.maximum(axis_tilt_mag - allow_camber, 0.0)
+        )
+    else:
+        effective_axis_tilt_squared = inputs["axis_tilt_squared"]
     return {
         "roll_progress": config.roll_progress * clipped_progress,
         "roll_mismatch": -config.roll_mismatch * inputs["mismatch_progress"],
@@ -242,11 +265,16 @@ def reward_terms_3d(xp, config: Rolling3DRewardConfig, inputs):
             / config.yaw_rate_sigma_rad_s**2
         ),
         "yaw_rate_command": config.yaw_rate_command * turning * xp.exp(
-            -xp.square(
-                inputs["rolling_axis_heading_rate"]
-                - inputs["yaw_rate_command"]
-            )
+            -xp.square(yaw_rate_command_error)
             / config.yaw_rate_command_sigma_rad_s**2
+        ),
+        "yaw_rate_command_cost": -config.yaw_rate_command_huber
+        * turning
+        * bounded_huber_cost_3d(
+            xp,
+            yaw_rate_command_error,
+            config.yaw_rate_command_sigma_rad_s,
+            config.yaw_rate_command_huber_clip,
         ),
         "yaw": config.yaw * not_turning * xp.exp(
             -xp.square(inputs["yaw"]) / config.yaw_sigma_rad**2
@@ -256,7 +284,7 @@ def reward_terms_3d(xp, config: Rolling3DRewardConfig, inputs):
             for name, value in stability_cost_terms.items()
         },
         "recovery": config.recovery * recovery_delta,
-        "axis_tilt": -config.axis_tilt * inputs["axis_tilt_squared"],
+        "axis_tilt": -config.axis_tilt * effective_axis_tilt_squared,
         "action_rate": -config.action_rate * inputs["action_rate"],
         "residual_action": (
             -config.residual_action * inputs["residual_action_cost"]

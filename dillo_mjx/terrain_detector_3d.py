@@ -158,9 +158,16 @@ class ProprioceptiveTerrainDetector:
 
 
 class ModeSwitchStateMachine:
-    """Hysteresis + dwell-lock + safe-brake interlock state machine."""
+    """Hysteresis + dwell-lock + symmetric-settle + safe-brake interlock state machine."""
 
-    VALID_STATES = ("WALK", "STAND_TO_ROLL", "ROLL", "BRAKE_FOR_STAND", "ROLL_TO_STAND")
+    VALID_STATES = (
+        "WALK",
+        "SETTLE_FOR_ROLL",
+        "STAND_TO_ROLL",
+        "ROLL",
+        "BRAKE_FOR_STAND",
+        "ROLL_TO_STAND",
+    )
 
     def __init__(
         self,
@@ -171,6 +178,12 @@ class ModeSwitchStateMachine:
         safe_stand_speed_m_s: float = 0.45,
         stall_immediate_score: float = 0.55,
         brake_timeout_s: float = 1.2,
+        settle_before_roll: bool = False,
+        settle_min_s: float = 0.26,
+        settle_timeout_s: float = 0.70,
+        settle_max_vx_m_s: float = 0.10,
+        settle_max_wz_rad_s: float = 0.12,
+        settle_max_lr_asym_rad: float = 0.14,
     ):
         if initial_state not in self.VALID_STATES:
             raise ValueError(f"Invalid initial_state: {initial_state!r}")
@@ -180,6 +193,12 @@ class ModeSwitchStateMachine:
         self.safe_stand_speed_m_s = float(safe_stand_speed_m_s)
         self.stall_immediate_score = float(stall_immediate_score)
         self.brake_timeout_s = float(brake_timeout_s)
+        self.settle_before_roll = bool(settle_before_roll)
+        self.settle_min_s = float(settle_min_s)
+        self.settle_timeout_s = float(settle_timeout_s)
+        self.settle_max_vx_m_s = float(settle_max_vx_m_s)
+        self.settle_max_wz_rad_s = float(settle_max_wz_rad_s)
+        self.settle_max_lr_asym_rad = float(settle_max_lr_asym_rad)
         self.time_in_state_s = 0.0
 
     def _enter(self, new_state: str) -> str:
@@ -201,6 +220,8 @@ class ModeSwitchStateMachine:
         cmd_vx: float,
         dt_s: float = 0.02,
         est_speed_m_s: float | None = None,
+        est_wz_rad_s: float | None = None,
+        lr_joint_asym_rad: float | None = None,
     ) -> dict:
         self.time_in_state_s += float(dt_s)
         event = None
@@ -212,7 +233,30 @@ class ModeSwitchStateMachine:
                 and detector_out.get("flat_confirmed")
                 and abs(float(cmd_vx)) >= 0.35
             ):
-                event = self._enter("STAND_TO_ROLL")
+                if self.settle_before_roll:
+                    event = self._enter("SETTLE_FOR_ROLL")
+                    applied_vx = 0.0
+                else:
+                    event = self._enter("STAND_TO_ROLL")
+        elif self.state == "SETTLE_FOR_ROLL":
+            applied_vx = 0.0
+            # Abort settle back to WALK if rough/uphill terrain appears while settling
+            if detector_out.get("rough_confirmed"):
+                event = self._enter("WALK")
+                applied_vx = float(cmd_vx)
+            else:
+                speed_quiet = est_speed_m_s is None or abs(float(est_speed_m_s)) <= self.settle_max_vx_m_s
+                yaw_quiet = est_wz_rad_s is None or abs(float(est_wz_rad_s)) <= self.settle_max_wz_rad_s
+                sym_ok = lr_joint_asym_rad is None or float(lr_joint_asym_rad) <= self.settle_max_lr_asym_rad
+                settled = (
+                    self.time_in_state_s >= self.settle_min_s
+                    and speed_quiet
+                    and yaw_quiet
+                    and sym_ok
+                )
+                timed_out = self.time_in_state_s >= self.settle_timeout_s
+                if settled or timed_out:
+                    event = self._enter("STAND_TO_ROLL")
         elif self.state == "ROLL":
             if self.time_in_state_s >= self.dwell_s and detector_out.get("rough_confirmed"):
                 event = self._enter("BRAKE_FOR_STAND")
@@ -234,22 +278,34 @@ class ModeSwitchStateMachine:
         }
 
 
+SLOPE_CLASS_NAMES = ("downhill", "flat", "uphill")
+
+
 class LearnedTerrainEstimator:
-    """Pure-NumPy online inference wrapper for Stage 3B terrain_estimator.json."""
+    """Pure-NumPy online inference wrapper for Stage 3B terrain_estimator.json (v1/v2/v3)."""
 
     def __init__(
         self,
         json_path: Path,
         *,
         ema_alpha: float = 0.15,
-        rough_high: float = 0.65,
-        flat_low: float = 0.15,
-        rough_confirm_steps: int = 8,
-        flat_confirm_steps: int = 50,
+        rough_high: float | None = None,
+        flat_low: float | None = None,
+        uphill_high: float = 0.65,
+        uphill_flat_low: float = 0.25,
+        downhill_high: float = 0.55,
+        rough_confirm_steps: int = 12,
+        flat_confirm_steps: int = 25,
+        slope_confirm_steps: int = 8,
     ):
         doc = json.loads(Path(json_path).read_text(encoding="utf-8"))
-        if doc.get("schema") not in ("terrain_estimator_mlp_v1", "terrain_estimator_mlp_v2"):
-            raise ValueError(f"Unsupported terrain estimator schema: {doc.get('schema')!r}")
+        self.schema = doc.get("schema")
+        if self.schema not in (
+            "terrain_estimator_mlp_v1",
+            "terrain_estimator_mlp_v2",
+            "terrain_estimator_mlp_v3",
+        ):
+            raise ValueError(f"Unsupported terrain estimator schema: {self.schema!r}")
         self.mean = np.asarray(doc["mean"], dtype=np.float32)
         self.std = np.asarray(doc["std"], dtype=np.float32)
         self.clip = float(doc.get("clip", 10.0))
@@ -261,31 +317,35 @@ class LearnedTerrainEstimator:
             )
             for layer in doc["layers"]
         ]
+        is_v3 = self.schema == "terrain_estimator_mlp_v3"
         self.ema_alpha = float(ema_alpha)
-        self.rough_high = float(rough_high)
-        self.flat_low = float(flat_low)
+        self.rough_high = float(0.76 if rough_high is None and is_v3 else (0.65 if rough_high is None else rough_high))
+        self.flat_low = float(0.26 if flat_low is None and is_v3 else (0.15 if flat_low is None else flat_low))
+        self.uphill_high = float(uphill_high)
+        self.uphill_flat_low = float(uphill_flat_low)
+        self.downhill_high = float(downhill_high)
         self.rough_confirm_steps = int(rough_confirm_steps)
         self.flat_confirm_steps = int(flat_confirm_steps)
+        self.slope_confirm_steps = int(slope_confirm_steps)
         self.reset()
 
     def reset(self) -> None:
         self._last_mode: str | None = None
         self._prob_ema: float | None = None
         self._slope_ema: float | None = None
+        self._slope_probs_ema: np.ndarray | None = None
         self._rough_streak = 0
         self._flat_streak = 0
+        self._downhill_streak = 0
+        self._uphill_streak = 0
 
-    def _forward(self, x_raw: np.ndarray) -> tuple[float, float, float]:
+    def _forward_logits(self, x_raw: np.ndarray) -> np.ndarray:
         x = np.clip((x_raw - self.mean) / self.std, -self.clip, self.clip)
         for act, kernel, bias in self.layers:
             x = x @ kernel + bias
             if act == "elu":
                 x = np.where(x >= 0.0, x, np.expm1(x))
-        logit = float(np.clip(x[0], -30.0, 30.0))
-        p_rough = 1.0 / (1.0 + math.exp(-logit))
-        pred_mm = float(x[1]) * 30.0
-        pred_slope_deg = float(x[2]) * 10.0 if x.shape[0] >= 3 else 0.0
-        return p_rough, pred_mm, pred_slope_deg
+        return np.asarray(x, dtype=np.float64)
 
     def update(
         self,
@@ -304,8 +364,11 @@ class LearnedTerrainEstimator:
         if self._last_mode is not None and self._last_mode != mode:
             self._prob_ema = None
             self._slope_ema = None
+            self._slope_probs_ema = None
             self._rough_streak = 0
             self._flat_streak = 0
+            self._downhill_streak = 0
+            self._uphill_streak = 0
         self._last_mode = mode
 
         feat = np.concatenate(
@@ -314,18 +377,70 @@ class LearnedTerrainEstimator:
                 np.array([1.0 if mode == "walk" else 0.0, 1.0 if mode == "roll" else 0.0, float(cmd_vx)], dtype=np.float32),
             ]
         )
-        p_raw, pred_mm, pred_slope_deg = self._forward(feat)
-        if self._prob_ema is None:
-            self._prob_ema = p_raw
-            self._slope_ema = pred_slope_deg
-        else:
-            self._prob_ema = (1.0 - self.ema_alpha) * self._prob_ema + self.ema_alpha * p_raw
-            self._slope_ema = (1.0 - self.ema_alpha) * self._slope_ema + self.ema_alpha * pred_slope_deg
+        out = self._forward_logits(feat)
+        logit_rough = float(np.clip(out[0], -30.0, 30.0))
+        p_rough_raw = 1.0 / (1.0 + math.exp(-logit_rough))
 
-        if self._prob_ema >= self.rough_high:
+        if self.schema == "terrain_estimator_mlp_v3":
+            slope_logits = np.clip(out[1:4], -30.0, 30.0)
+            shifted = slope_logits - float(np.max(slope_logits))
+            exp_s = np.exp(shifted)
+            slope_probs_raw = (exp_s / np.sum(exp_s)).astype(np.float64)
+            if self._prob_ema is None or self._slope_probs_ema is None:
+                self._prob_ema = p_rough_raw
+                self._slope_probs_ema = slope_probs_raw
+            else:
+                self._prob_ema = (1.0 - self.ema_alpha) * self._prob_ema + self.ema_alpha * p_rough_raw
+                self._slope_probs_ema = (1.0 - self.ema_alpha) * self._slope_probs_ema + self.ema_alpha * slope_probs_raw
+            p_downhill, p_flat_slope, p_uphill = (float(v) for v in self._slope_probs_ema)
+            slope_idx = int(np.argmax(self._slope_probs_ema))
+            slope_class = SLOPE_CLASS_NAMES[slope_idx]
+            if p_downhill >= self.downhill_high:
+                self._downhill_streak += 1
+                self._uphill_streak = 0
+            elif p_uphill >= self.uphill_high:
+                self._uphill_streak += 1
+                self._downhill_streak = 0
+            else:
+                self._downhill_streak = 0
+                self._uphill_streak = 0
+            downhill_confirmed = self._downhill_streak >= self.slope_confirm_steps
+            uphill_confirmed = self._uphill_streak >= self.slope_confirm_steps
+            unrollable_score = max(self._prob_ema, p_uphill)
+            unrollable_hit = (self._prob_ema >= self.rough_high) or (p_uphill >= self.uphill_high)
+            rollable_hit = (self._prob_ema <= self.flat_low) and (p_uphill <= self.uphill_flat_low)
+            pred_mm = 0.0
+            # Coarse directional proxy kept only so legacy telemetry plots don't crash
+            pred_slope_proxy = 5.0 * (p_uphill - p_downhill)
+        else:
+            pred_mm = float(out[1]) * 30.0
+            pred_slope_deg = float(out[2]) * 10.0 if out.shape[0] >= 3 else 0.0
+            if self._prob_ema is None:
+                self._prob_ema = p_rough_raw
+                self._slope_ema = pred_slope_deg
+            else:
+                self._prob_ema = (1.0 - self.ema_alpha) * self._prob_ema + self.ema_alpha * p_rough_raw
+                self._slope_ema = (1.0 - self.ema_alpha) * self._slope_ema + self.ema_alpha * pred_slope_deg
+            pred_slope_proxy = float(self._slope_ema)
+            if pred_slope_proxy <= -2.2:
+                slope_class = "downhill"
+                p_downhill, p_flat_slope, p_uphill = 1.0, 0.0, 0.0
+            elif pred_slope_proxy >= 2.2:
+                slope_class = "uphill"
+                p_downhill, p_flat_slope, p_uphill = 0.0, 0.0, 1.0
+            else:
+                slope_class = "flat"
+                p_downhill, p_flat_slope, p_uphill = 0.0, 1.0, 0.0
+            downhill_confirmed = slope_class == "downhill"
+            uphill_confirmed = slope_class == "uphill"
+            unrollable_score = float(self._prob_ema)
+            unrollable_hit = self._prob_ema >= self.rough_high
+            rollable_hit = self._prob_ema <= self.flat_low
+
+        if unrollable_hit:
             self._rough_streak += 1
             self._flat_streak = 0
-        elif self._prob_ema <= self.flat_low:
+        elif rollable_hit:
             self._flat_streak += 1
             self._rough_streak = 0
         else:
@@ -334,17 +449,32 @@ class LearnedTerrainEstimator:
 
         rough_confirmed = self._rough_streak >= self.rough_confirm_steps
         flat_confirmed = self._flat_streak >= self.flat_confirm_steps
+        trigger_source = "none"
+        if rough_confirmed:
+            if self.schema == "terrain_estimator_mlp_v3" and p_uphill >= self.uphill_high and p_uphill > self._prob_ema:
+                trigger_source = f"{mode}_uphill"
+            else:
+                trigger_source = f"{mode}_rough" if self.schema == "terrain_estimator_mlp_v3" else f"{mode}_learned"
         return {
             "mode": mode,
-            "roughness_score": float(self._prob_ema),
-            "p_rough_raw": float(p_raw),
+            "schema": self.schema,
+            "roughness_score": float(unrollable_score),
+            "p_rough": float(self._prob_ema),
+            "p_rough_raw": float(p_rough_raw),
+            "p_downhill": float(p_downhill),
+            "p_flat_slope": float(p_flat_slope),
+            "p_uphill": float(p_uphill),
+            "slope_class": slope_class,
+            "downhill_confirmed": bool(downhill_confirmed),
+            "uphill_confirmed": bool(uphill_confirmed),
+            "surface_rough_confirmed": bool(self._prob_ema >= self.rough_high and rough_confirmed),
             "pred_rough_mm": float(pred_mm),
-            "pred_signed_slope_deg": float(self._slope_ema),
+            "pred_signed_slope_deg": float(pred_slope_proxy),
             "bump_score": float(self._prob_ema),
-            "stall_score": float(self._prob_ema) if mode == "roll" else 0.0,
+            "stall_score": float(unrollable_score) if mode == "roll" else 0.0,
             "rough_streak": int(self._rough_streak),
             "flat_streak": int(self._flat_streak),
             "rough_confirmed": bool(rough_confirmed),
             "flat_confirmed": bool(flat_confirmed),
-            "trigger_source": f"{mode}_learned" if rough_confirmed else "none",
+            "trigger_source": trigger_source,
         }

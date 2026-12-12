@@ -217,6 +217,9 @@ class RollingStudentDRPPOContractTest(unittest.TestCase):
         self.assertEqual(args.max_devices, 4)
 
     def test_primitive_geometry_selects_matching_reference_and_lateral_mode(self):
+        default_prim = Path(__file__).resolve().parents[1] / "results" / "rollingquad_primitive_stiff_cem" / "03_strict_10s" / "best_phase_controller.json"
+        if not default_prim.is_file():
+            self.skipTest("local primitive CEM reference artifact under results/ not present")
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             student = root / "student_params"
@@ -284,6 +287,110 @@ class RollingStudentDRPPOContractTest(unittest.TestCase):
                         str(root / "output"),
                     ]
                 )
+
+    def test_full_spectrum_v7_recipe_configures_speed_turn_slope_and_mirror(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            student = root / "student_params"
+            controller = root / "controller.json"
+            student.write_bytes(b"placeholder")
+            controller.write_text("{}", encoding="utf-8")
+            args = train_mjx_3d_roll_student_dr_ppo.parse_args(
+                [
+                    str(student),
+                    "--controller",
+                    str(controller),
+                    "--full-spectrum-v7-recipe",
+                    "--out",
+                    str(root / "output"),
+                ]
+            )
+
+        self.assertTrue(args.command_conditioned)
+        self.assertAlmostEqual(args.forward_command_min_m_s, 0.35)
+        self.assertAlmostEqual(args.forward_command_max_m_s, 1.25)
+        self.assertAlmostEqual(args.turn_command_max_rad_s, 0.40)
+        self.assertEqual(args.forward_velocity_frame, "heading")
+        self.assertAlmostEqual(args.abduction_action_scale, 0.13)
+        self.assertAlmostEqual(args.mirror_weight, 0.20)
+        self.assertAlmostEqual(args.slope_probability, 0.45)
+        self.assertEqual(tuple(args.slope_angle_range_deg), (-8.0, 4.5))
+        self.assertAlmostEqual(args.handoff_initial_speed_max_m_s, 1.25)
+        self.assertAlmostEqual(args.learning_rate, 1.0e-4)
+
+    def test_recondition_student_preserves_8dof_and_eliminates_dead_channel_explosion(self):
+        from dillo_mjx.deployment_walking_v2 import mirror_deploy_observation
+
+        rng = np.random.default_rng(42)
+        mean_frames = rng.normal(0.0, 0.05, size=(20, 36)).astype(np.float32)
+        std_frames = rng.uniform(0.04, 0.50, size=(20, 36)).astype(np.float32)
+        # Simulate an 8-DoF student normalizer with 1e-3 clamp on dead channels
+        mean_frames[:, [7, 9, 10, 24, 27, 30, 33]] = 1e-5
+        mean_frames[:, 11] = 0.99998
+        std_frames[:, [7, 9, 10, 11, 24, 27, 30, 33]] = 0.001
+
+        student_720 = {
+            "params": {
+                "hidden_0": {
+                    "kernel": (rng.normal(size=(720, 32)) / np.sqrt(720.0)).astype(np.float32),
+                    "bias": rng.normal(0.0, 0.1, size=(32,)).astype(np.float32),
+                },
+                "hidden_1": {
+                    "kernel": (rng.normal(size=(32, 16)) / np.sqrt(32.0)).astype(np.float32),
+                    "bias": rng.normal(0.0, 0.1, size=(16,)).astype(np.float32),
+                },
+                "location": {
+                    "kernel": (rng.normal(size=(16, 12)) / np.sqrt(16.0)).astype(np.float32),
+                    "bias": rng.normal(0.0, 0.1, size=(12,)).astype(np.float32),
+                },
+            }
+        }
+
+        def forward(obs_batch, m_vec, s_vec, actor_tree):
+            h = (obs_batch - m_vec) / s_vec
+            for layer_name in ("hidden_0", "hidden_1"):
+                layer = actor_tree["params"][layer_name]
+                h = self._elu(h @ layer["kernel"] + layer["bias"])
+            head = actor_tree["params"]["location"]
+            return np.tanh(h @ head["kernel"] + head["bias"])
+
+        new_mean, new_std, recond_actor = (
+            train_mjx_3d_roll_student_dr_ppo.recondition_student_for_12dof_full_spectrum(
+                mean_frames.reshape(-1),
+                std_frames.reshape(-1),
+                student_720,
+                enable_abduction=True,
+                full_spectrum=True,
+            )
+        )
+
+        # 1. Exact output preservation on canonical 8-DoF observations
+        obs_8dof = rng.normal(0.0, 0.25, size=(16, 20, 36)).astype(np.float32)
+        obs_8dof[:, :, [7, 9, 10, 24, 27, 30, 33]] = 0.0
+        obs_8dof[:, :, 11] = 1.0
+        flat_8dof = obs_8dof.reshape(16, 720)
+        orig_act = forward(
+            flat_8dof, mean_frames.reshape(-1), std_frames.reshape(-1), student_720
+        )
+        recond_act = forward(flat_8dof, new_mean, new_std, recond_actor)
+        np.testing.assert_allclose(recond_act, orig_act, rtol=1e-5, atol=1e-5)
+
+        # 2. Zero step-0 perturbation from 12-DoF prev_act_abd noise & frame-19 zero desired_z
+        obs_12dof = obs_8dof.copy()
+        obs_12dof[:, :, [24, 27, 30, 33]] = rng.normal(0.0, 0.04, size=(16, 20, 4)).astype(
+            np.float32
+        )
+        obs_12dof[:, 19, 11] = 0.0
+        recond_noisy_act = forward(
+            obs_12dof.reshape(16, 720), new_mean, new_std, recond_actor
+        )
+        np.testing.assert_allclose(recond_noisy_act, recond_act, rtol=1e-6, atol=1e-6)
+
+        # 3. Normalizer commutes with mirror_deploy_observation
+        x_any = rng.normal(0.0, 0.5, size=(8, 720)).astype(np.float32)
+        lhs = (mirror_deploy_observation(np, x_any) - new_mean) / new_std
+        rhs = mirror_deploy_observation(np, (x_any - new_mean) / new_std)
+        np.testing.assert_allclose(lhs, rhs, rtol=1e-6, atol=1e-6)
 
 
 if __name__ == "__main__":

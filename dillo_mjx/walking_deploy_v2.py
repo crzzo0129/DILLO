@@ -26,18 +26,32 @@ import time
 
 import numpy as np
 
+from dillo_mjx.deploy_symmetry import (
+    mirror_action as mirror_symmetry_action,
+    mirror_observation as mirror_symmetry_observation,
+)
 from dillo_mjx.deployment_walking_v2 import (
     DeployEvaluation,
     bounded_normalized_square,
     deploy_checkpoint_rank,
     deploy_checkpoint_rank_v3,
     deploy_checkpoint_rank_v4,
+    deploy_checkpoint_rank_v5,
+    deploy_checkpoint_rank_v6,
+    deploy_checkpoint_rank_v7,
+    deploy_checkpoint_rank_v8,
+    homologous_lr_joint_metrics,
+    joint_hf_energy_fraction,
     mirror_deploy_action,
     mirror_deploy_observation,
     quaternion_yaw,
     signed_cross_track_error,
     smooth_normalized_square,
     straight_speed_terms,
+)
+from dillo_mjx.kinematic_gait_reference import (
+    GAIT_STYLE_PRESETS,
+    causal_phase_matched_gait_terms,
 )
 from dillo_mjx.runtime import configure_cloud_runtime, describe_runtime
 
@@ -115,13 +129,15 @@ def actor_mirror_consistency_scope(
     loss_module,
     *,
     weight,
+    fb_weight=0.0,
+    bidirectional=False,
     array_module,
     stop_gradient,
     action_scale=None,
 ):
-    """Add mirror equivariance to the PPO Actor loss."""
+    """Add left/right (and optional front/back) mirror equivariance to the PPO Actor loss."""
 
-    if weight <= 0.0:
+    if weight <= 0.0 and fb_weight <= 0.0:
         yield
         return
 
@@ -144,28 +160,65 @@ def actor_mirror_consistency_scope(
             **kwargs,
         )
         observation = data.observation
-        mirrored_observation = mirror_deploy_observation(
-            array_module, observation
-        )
         policy_apply = ppo_network.policy_network.apply
         distribution = ppo_network.parametric_action_distribution
         canonical_logits = policy_apply(
             normalizer_params, params.policy, observation
         )
-        mirrored_logits = policy_apply(
-            normalizer_params, params.policy, mirrored_observation
+        raw_canonical_action = distribution.mode(canonical_logits)
+        canonical_action = (
+            raw_canonical_action
+            if bidirectional
+            else stop_gradient(raw_canonical_action)
         )
-        canonical_action = stop_gradient(
-            distribution.mode(canonical_logits)
-        )
-        mirrored_policy_action = distribution.mode(mirrored_logits)
-        consistency = mirror_action_consistency_mse(
-            array_module,
-            canonical_action,
-            mirrored_policy_action,
-            action_scale=action_scale,
-        )
-        weighted = weight * consistency
+
+        consistency = array_module.zeros(())
+        weighted = array_module.zeros(())
+        if weight > 0.0:
+            mirrored_observation = mirror_deploy_observation(
+                array_module, observation
+            )
+            mirrored_logits = policy_apply(
+                normalizer_params, params.policy, mirrored_observation
+            )
+            mirrored_policy_action = distribution.mode(mirrored_logits)
+            consistency = mirror_action_consistency_mse(
+                array_module,
+                canonical_action,
+                mirrored_policy_action,
+                action_scale=action_scale,
+            )
+            weighted = weighted + weight * consistency
+
+        fb_consistency = array_module.zeros(())
+        if fb_weight > 0.0:
+            fb_obs = mirror_symmetry_observation(
+                array_module, observation, "front_back"
+            )
+            fb_logits = policy_apply(
+                normalizer_params, params.policy, fb_obs
+            )
+            fb_policy_action = distribution.mode(fb_logits)
+            fb_mapped = mirror_symmetry_action(
+                array_module, fb_policy_action, "front_back"
+            )
+            if action_scale is not None:
+                scale = array_module.asarray(action_scale)
+                fb_err = (fb_mapped - canonical_action) * scale
+            else:
+                fb_err = fb_mapped - canonical_action
+            cmd = observation[..., 6:9]
+            straight_mask = (
+                (array_module.abs(cmd[..., 0]) > 0.05)
+                & (array_module.abs(cmd[..., 1]) < 0.05)
+                & (array_module.abs(cmd[..., 2]) < 0.15)
+            )
+            per_sample = array_module.mean(array_module.square(fb_err), axis=-1)
+            fb_consistency = array_module.sum(
+                array_module.where(straight_mask, per_sample, 0.0)
+            ) / array_module.maximum(array_module.sum(straight_mask), 1.0)
+            weighted = weighted + fb_weight * fb_consistency
+
         metrics = dict(metrics)
         metrics["ppo_total_loss"] = metrics.get("total_loss", base_loss)
         metrics["total_loss"] = base_loss + weighted
@@ -173,6 +226,7 @@ def actor_mirror_consistency_scope(
         metrics["actor_mirror_consistency_rms"] = array_module.sqrt(
             consistency
         )
+        metrics["actor_fb_mirror_consistency_loss"] = fb_consistency
         metrics["actor_mirror_consistency_weighted_loss"] = weighted
         return base_loss + weighted, metrics
 
@@ -229,6 +283,384 @@ def parse_args(argv=None):
         type=float,
         default=0.0,
         help="enable rough heightfield terrain with given max height in meters (e.g. 0.035)",
+    )
+    parser.add_argument(
+        "--terrain-slope-max-deg",
+        type=float,
+        default=0.0,
+        help="enable omnidirectional inclined planes up to this angle in degrees (e.g. 10.0)",
+    )
+    parser.add_argument(
+        "--terrain-slope-probability",
+        type=float,
+        default=0.45,
+        help="fraction of non-flat terrains with a directional slope when --terrain-slope-max-deg > 0",
+    )
+    parser.add_argument(
+        "--fore-aft-ema-tau-s",
+        type=float,
+        default=0.0,
+        help="EMA time constant (s) for stride-averaged fore/aft leg-length & pose balance during walking (0 = legacy instantaneous)",
+    )
+    parser.add_argument(
+        "--action-accel-weight",
+        type=float,
+        default=0.0,
+        help="quadratic second-order physical action jerk penalty weight",
+    )
+    parser.add_argument(
+        "--joint-accel-weight",
+        type=float,
+        default=0.0,
+        help="quadratic second-order physical joint-angle acceleration penalty weight (damps 6.7 Hz mechanical resonance)",
+    )
+    parser.add_argument(
+        "--stuck-stance-reset-clearance",
+        type=float,
+        default=0.008,
+        help="minimum foot clearance (m) required to reset stuck-stance timer",
+    )
+    parser.add_argument(
+        "--quadratic-action-rate-weight",
+        type=float,
+        default=None,
+        help="override base DeployEnv quadratic action-rate weight (None keeps default 0.10)",
+    )
+    parser.add_argument(
+        "--trot-phase-weight",
+        type=float,
+        default=0.0,
+        help="diagonal trot touchdown phase reward weight",
+    )
+    parser.add_argument(
+        "--cycle-balance-weight",
+        type=float,
+        default=0.0,
+        help="left/right stride-cycle mean/ROM/span balance penalty weight",
+    )
+    parser.add_argument(
+        "--min-cycle-s",
+        type=float,
+        default=0.20,
+        help="minimum valid stride cycle period in seconds (e.g. 0.34 caps step frequency <= 2.9 Hz)",
+    )
+    parser.add_argument(
+        "--min-swing-s",
+        type=float,
+        default=0.06,
+        help="minimum valid supported swing duration in seconds",
+    )
+    parser.add_argument(
+        "--air-time-target-s",
+        type=float,
+        default=None,
+        help="override swing air-time target in seconds (default 0.15)",
+    )
+    parser.add_argument(
+        "--air-time-weight",
+        type=float,
+        default=None,
+        help="override swing air-time reward weight (default 0.20)",
+    )
+    parser.add_argument(
+        "--short-air-penalty-weight",
+        type=float,
+        default=0.0,
+        help="penalty weight for rapid-tap touchdowns shorter than --short-air-min-s",
+    )
+    parser.add_argument(
+        "--short-air-min-s",
+        type=float,
+        default=0.13,
+        help="minimum swing air time before short-step penalty vanishes",
+    )
+    parser.add_argument(
+        "--joint-velocity-weight",
+        type=float,
+        default=None,
+        help="override joint velocity squared penalty weight (default 0.0004)",
+    )
+    parser.add_argument(
+        "--alive-bonus",
+        type=float,
+        default=None,
+        help="override base per-step survival reward ALIVE_W (default 0.50)",
+    )
+    parser.add_argument(
+        "--termination-penalty",
+        type=float,
+        default=None,
+        help="override terminal fall penalty TERM_W (default 1.0; e.g. 45.0 prevents suicide optima)",
+    )
+    parser.add_argument(
+        "--track-lin-weight",
+        type=float,
+        default=None,
+        help="override base linear velocity tracking weight TRACK_LIN_W (default 1.50)",
+    )
+    parser.add_argument(
+        "--track-ang-weight",
+        type=float,
+        default=None,
+        help="override base yaw-rate tracking weight TRACK_ANG_W (default 0.80)",
+    )
+    parser.add_argument(
+        "--track-sigma",
+        type=float,
+        default=None,
+        help="override Gaussian velocity tracking width TRACK_SIGMA (default 0.25)",
+    )
+    parser.add_argument(
+        "--pose-walk-weight",
+        type=float,
+        default=None,
+        help="override walking joint pose deviation weight POSE_WALK_W (default 0.02)",
+    )
+    parser.add_argument(
+        "--z-min",
+        type=float,
+        default=None,
+        help="override minimum torso clearance Z_MIN before termination (default 0.10)",
+    )
+    parser.add_argument(
+        "--axle-mean-balance",
+        action="store_true",
+        help=(
+            "measure fore/aft leg-length & pose balance using instantaneous front-axle mean "
+            "minus rear-axle mean across all commands (identically zero for diagonal trot swing "
+            "while instantaneously blocking two-leg split-squat lunges)"
+        ),
+    )
+    parser.add_argument(
+        "--stuck-stance-weight",
+        type=float,
+        default=0.0,
+        help="per-foot penalty weight when a foot stays grounded past --stuck-stance-max-s during moving commands",
+    )
+    parser.add_argument(
+        "--stuck-stance-max-s",
+        type=float,
+        default=0.32,
+        help="maximum continuous stance duration (s) before stuck-stance penalty activates during moving commands",
+    )
+    parser.add_argument(
+        "--nonnegative-air-reward",
+        action="store_true",
+        help="use non-negative bell-plateau air-time reward so early exploratory foot lifts are not punished below standing",
+    )
+    parser.add_argument(
+        "--omni-lin-progress-weight",
+        type=float,
+        default=0.0,
+        help="bounded directional linear velocity progress reward along any (vx, vy) command",
+    )
+    parser.add_argument(
+        "--omni-ang-progress-weight",
+        type=float,
+        default=0.0,
+        help="bounded directional yaw-rate progress reward along any wz command",
+    )
+    parser.add_argument(
+        "--command-aligned-lift",
+        action="store_true",
+        help="gate foot lift reward by directed velocity along command instead of undirected horizontal foot shaking",
+    )
+    parser.add_argument(
+        "--omnidirectional-commands",
+        action="store_true",
+        help="sample full omnidirectional walking commands (forward, backward, fast/in-place turning, lateral, and stand) during mixed stage",
+    )
+    parser.add_argument(
+        "--v5-selection-metrics",
+        action="store_true",
+        help="rank checkpoints with natural-cadence FFT (<4.5 Hz) and second-order jerk gates in addition to V4 metrics",
+    )
+    parser.add_argument(
+        "--v6-selection-metrics",
+        action="store_true",
+        help="rank checkpoints enforcing homologous FL==FR & RL==RR 3-joint waveform symmetry and strict straightness",
+    )
+    parser.add_argument(
+        "--v7-selection-metrics",
+        action="store_true",
+        help="rank checkpoints enforcing 4-leg 3-D IK orbit tracking (active rear hips) + homologous symmetry + strict straightness",
+    )
+    parser.add_argument(
+        "--ik-gait-style",
+        choices=tuple(GAIT_STYLE_PRESETS.keys()),
+        default=None,
+        help="3-D SE(2) omnidirectional IK trot reference style for causal phase-matched gait imitation",
+    )
+    parser.add_argument(
+        "--ik-joint-weight",
+        type=float,
+        default=0.0,
+        help="positive Gaussian imitation reward weight on 12-joint causal phase-matched IK reference",
+    )
+    parser.add_argument(
+        "--ik-joint-sigma-rad",
+        type=float,
+        default=0.22,
+        help="Gaussian tolerance (rad) for 12-joint IK reference reward",
+    )
+    parser.add_argument(
+        "--ik-foot-weight",
+        type=float,
+        default=0.0,
+        help="positive Gaussian imitation reward weight on 3-D torso-frame foot-tip D-curve reference",
+    )
+    parser.add_argument(
+        "--ik-foot-sigma-m",
+        type=float,
+        default=0.026,
+        help="Gaussian tolerance (m) for 3-D torso-frame foot-tip reference reward",
+    )
+    parser.add_argument(
+        "--ik-contact-weight",
+        type=float,
+        default=0.0,
+        help="diagonal contact-mask agreement reward weight against matched IK reference phase",
+    )
+    parser.add_argument(
+        "--slip-weight",
+        type=float,
+        default=None,
+        help="override base stance-foot horizontal slip penalty weight SLIP_W (default 0.50)",
+    )
+    parser.add_argument(
+        "--scuff-weight",
+        type=float,
+        default=None,
+        help="override base near-ground swing scuff penalty weight SCUFF_W (default 0.30)",
+    )
+    parser.add_argument(
+        "--clearance-target",
+        type=float,
+        default=None,
+        help="override base swing foot clearance target CLEARANCE_TARGET in meters (default 0.040)",
+    )
+    parser.add_argument(
+        "--v8-selection-metrics",
+        action="store_true",
+        help="rank checkpoints prioritizing low whole-body CoM & torso oscillation alongside V7 IK gait quality",
+    )
+    parser.add_argument(
+        "--ik-pll-lock",
+        action="store_true",
+        help="lock causal IK reference phase via a +-35% PLL window to prevent 2x frequency skipping",
+    )
+    parser.add_argument(
+        "--lin-z-weight",
+        type=float,
+        default=None,
+        help="override base body-frame vertical bounce velocity penalty LIN_Z_W (default 2.0)",
+    )
+    parser.add_argument(
+        "--ang-xy-weight",
+        type=float,
+        default=None,
+        help="override base torso roll/pitch angular velocity penalty ANG_XY_W (default 0.05)",
+    )
+    parser.add_argument(
+        "--orient-weight",
+        type=float,
+        default=None,
+        help="override base torso upright orientation penalty ORIENT_W (default 5.0)",
+    )
+    parser.add_argument(
+        "--com-accel-weight",
+        type=float,
+        default=0.0,
+        help="bounded normalized penalty weight on 3-D whole-body CoM linear acceleration jitter",
+    )
+    parser.add_argument(
+        "--com-accel-scale-m-s2",
+        type=float,
+        default=4.0,
+        help="physical scale (m/s^2) for whole-body CoM linear acceleration penalty",
+    )
+    parser.add_argument(
+        "--torso-ang-accel-weight",
+        type=float,
+        default=0.0,
+        help="bounded normalized penalty weight on 3-axis torso angular acceleration jitter",
+    )
+    parser.add_argument(
+        "--torso-ang-accel-scale-rad-s2",
+        type=float,
+        default=35.0,
+        help="physical scale (rad/s^2) for torso angular acceleration penalty",
+    )
+    parser.add_argument(
+        "--touchdown-impact-weight",
+        type=float,
+        default=0.0,
+        help="soft-landing penalty weight on downward vertical foot slamming velocity near ground contact",
+    )
+    parser.add_argument(
+        "--com-glide-weight",
+        type=float,
+        default=0.0,
+        help="velocity-gated positive Gaussian bonus rewarding smooth level CoM & torso glide",
+    )
+    parser.add_argument(
+        "--bidirectional-mirror",
+        action="store_true",
+        help="update both canonical and mirrored policy branches symmetrically without stop_gradient",
+    )
+    parser.add_argument(
+        "--fb-mirror-weight",
+        type=float,
+        default=0.0,
+        help="front/back (x -> -x, FL<->RL, FR<->RR) actor symmetry regularizer weight on straight commands",
+    )
+    parser.add_argument(
+        "--lr-ema-pose-weight",
+        type=float,
+        default=0.0,
+        help="stride-averaged (EMA) left/right homologous 3-joint (abd, hip, knee) mean balance penalty weight",
+    )
+    parser.add_argument(
+        "--lr-ema-pose-scale-rad",
+        type=float,
+        default=0.08,
+        help="physical tolerance (rad) for stride-averaged left/right homologous 3-joint mean difference",
+    )
+    parser.add_argument(
+        "--lr-ema-amp-weight",
+        type=float,
+        default=0.0,
+        help="stride-averaged (EMA) left/right homologous 3-joint RMS swing amplitude equality penalty weight",
+    )
+    parser.add_argument(
+        "--lr-ema-amp-scale-rad",
+        type=float,
+        default=0.08,
+        help="physical tolerance (rad) for stride-averaged left/right homologous 3-joint RMS amplitude difference",
+    )
+    parser.add_argument(
+        "--four-leg-length-weight",
+        type=float,
+        default=0.0,
+        help="stride-averaged (EMA) 4-leg equal leg-length balance penalty weight (eliminates diagonal-stilt nullspace)",
+    )
+    parser.add_argument(
+        "--four-leg-length-scale-m",
+        type=float,
+        default=0.012,
+        help="physical tolerance (m) for stride-averaged 4-leg geometric leg-length dispersion",
+    )
+    parser.add_argument(
+        "--diag-foot-weight",
+        type=float,
+        default=0.0,
+        help="coordinate-free torso-frame diagonal foot (dx, dz) synchronization penalty weight on straight commands",
+    )
+    parser.add_argument(
+        "--diag-foot-scale-m",
+        type=float,
+        default=0.025,
+        help="physical tolerance (m) for diagonal partner foot (dx, dz) synchronization error",
     )
     parser.add_argument(
         "--collision-model",
@@ -548,6 +980,24 @@ def parse_args(argv=None):
         parser.error("--command-deadzone must be nonnegative")
     if not math.isfinite(args.terrain_max_height) or args.terrain_max_height < 0.0:
         parser.error("--terrain-max-height must be finite and nonnegative")
+    if not math.isfinite(args.terrain_slope_max_deg) or not 0.0 <= args.terrain_slope_max_deg <= 30.0:
+        parser.error("--terrain-slope-max-deg must be in [0, 30]")
+    if not 0.0 <= args.terrain_slope_probability <= 1.0:
+        parser.error("--terrain-slope-probability must be in [0, 1]")
+    for name in (
+        "fore_aft_ema_tau_s",
+        "action_accel_weight",
+        "trot_phase_weight",
+        "cycle_balance_weight",
+        "short_air_penalty_weight",
+        "fb_mirror_weight",
+        "lr_ema_pose_weight",
+        "lr_ema_amp_weight",
+        "four_leg_length_weight",
+        "diag_foot_weight",
+    ):
+        if getattr(args, name) < 0.0:
+            parser.error(f"--{name.replace('_', '-')} must be nonnegative")
     if args.train_speed_range is not None:
         speed_min, speed_max = args.train_speed_range
         if (
@@ -604,6 +1054,10 @@ def parse_args(argv=None):
         "stand_body_linear_scale_m_s",
         "stand_action_scale_rad",
         "stand_height_scale_m",
+        "lr_ema_pose_scale_rad",
+        "lr_ema_amp_scale_rad",
+        "four_leg_length_scale_m",
+        "diag_foot_scale_m",
     ):
         if getattr(args, name) <= 0.0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
@@ -684,13 +1138,82 @@ def _run(args):
         base.DEPLOY_DR = False
         base.w3.DOMAIN_RANDOMIZE = False
     base.COLLISION_MODEL = args.collision_model
-    if args.terrain_max_height > 0.0:
-        if args.terrain_max_height < base.TERRAIN_CONFIG.min_height_m:
+    base.ACCEL_W = float(args.action_accel_weight)
+    base.QDD_W = float(args.joint_accel_weight)
+    base.STUCK_STANCE_RESET_CLEARANCE = float(args.stuck_stance_reset_clearance)
+    if args.quadratic_action_rate_weight is not None:
+        base.RATE_W = float(args.quadratic_action_rate_weight)
+    base.TROT_PHASE_W = float(args.trot_phase_weight)
+    base.CYCLE_BALANCE_W = float(args.cycle_balance_weight)
+    base.CYCLE_MIN_S = float(args.min_cycle_s)
+    base.CYCLE_MIN_SWING_S = float(args.min_swing_s)
+    base.HIP_ROM_MIN_CYCLE_S = float(args.min_cycle_s)
+    base.HIP_ROM_MIN_SWING_S = float(args.min_swing_s)
+    if args.air_time_target_s is not None:
+        base.AIR_TIME_TARGET = float(args.air_time_target_s)
+    if args.air_time_weight is not None:
+        base.AIR_TIME_W = float(args.air_time_weight)
+    base.SHORT_AIR_W = float(args.short_air_penalty_weight)
+    base.SHORT_AIR_MIN_S = float(args.short_air_min_s)
+    if args.joint_velocity_weight is not None:
+        base.JVEL_W = float(args.joint_velocity_weight)
+    if args.slip_weight is not None:
+        base.SLIP_W = float(args.slip_weight)
+    if args.scuff_weight is not None:
+        base.SCUFF_W = float(args.scuff_weight)
+    if args.clearance_target is not None:
+        base.CLEARANCE_TARGET = float(args.clearance_target)
+    if args.lin_z_weight is not None:
+        base.LIN_Z_W = float(args.lin_z_weight)
+        base.w3.LIN_Z_W = float(args.lin_z_weight)
+    if args.ang_xy_weight is not None:
+        base.ANG_XY_W = float(args.ang_xy_weight)
+        base.w3.ANG_XY_W = float(args.ang_xy_weight)
+    if args.orient_weight is not None:
+        base.ORIENT_W = float(args.orient_weight)
+        base.w3.ORIENT_W = float(args.orient_weight)
+    if args.alive_bonus is not None:
+        base.ALIVE_W = float(args.alive_bonus)
+        base.w3.ALIVE_W = float(args.alive_bonus)
+    if args.termination_penalty is not None:
+        base.TERM_W = float(args.termination_penalty)
+        base.w3.TERM_W = float(args.termination_penalty)
+    if args.track_lin_weight is not None:
+        base.TRACK_LIN_W = float(args.track_lin_weight)
+        base.w3.TRACK_LIN_W = float(args.track_lin_weight)
+    if args.track_ang_weight is not None:
+        base.TRACK_ANG_W = float(args.track_ang_weight)
+        base.w3.TRACK_ANG_W = float(args.track_ang_weight)
+    if args.track_sigma is not None:
+        base.TRACK_SIGMA = float(args.track_sigma)
+        base.w3.TRACK_SIGMA = float(args.track_sigma)
+    if args.pose_walk_weight is not None:
+        base.POSE_WALK_W = float(args.pose_walk_weight)
+    if args.z_min is not None:
+        base.Z_MIN = float(args.z_min)
+        base.w3.Z_MIN = float(args.z_min)
+    base.STUCK_STANCE_W = float(args.stuck_stance_weight)
+    base.STUCK_STANCE_MAX_S = float(args.stuck_stance_max_s)
+    base.NONNEGATIVE_AIR_REWARD = bool(args.nonnegative_air_reward)
+    base.OMNI_LIN_PROGRESS_W = float(args.omni_lin_progress_weight)
+    base.OMNI_ANG_PROGRESS_W = float(args.omni_ang_progress_weight)
+    base.COMMAND_ALIGNED_LIFT = bool(args.command_aligned_lift)
+
+    if args.terrain_max_height > 0.0 or args.terrain_slope_max_deg > 0.0:
+        rough_h = max(args.terrain_max_height, base.TERRAIN_CONFIG.min_height_m if args.terrain_max_height > 0.0 else 0.005)
+        if 0.0 < args.terrain_max_height < base.TERRAIN_CONFIG.min_height_m:
             base.TERRAIN_CONFIG = replace(
                 base.TERRAIN_CONFIG,
                 min_height_m=args.terrain_max_height,
             )
-        base.enable_deploy_terrain(args.terrain_max_height)
+            rough_h = args.terrain_max_height
+        base.enable_deploy_terrain(
+            rough_h if args.terrain_max_height > 0.0 else 0.005,
+            slope_max_deg=args.terrain_slope_max_deg,
+            slope_probability=args.terrain_slope_probability if args.terrain_slope_max_deg > 0.0 else 0.0,
+        )
+    else:
+        base.TERRAIN = False
 
     class DeployEnvV2(base.DeployEnv):
         def __init__(
@@ -699,6 +1222,7 @@ def _run(args):
             stage,
             fixed_command=None,
             training,
+            terrain=None,
             deploy_dr,
             observation_noise,
         ):
@@ -710,6 +1234,7 @@ def _run(args):
             )
             self._training = bool(training)
             super().__init__(
+                terrain=terrain,
                 deploy_dr=bool(deploy_dr),
                 obs_noise=float(observation_noise),
             )
@@ -727,17 +1252,50 @@ def _run(args):
             if (hip_body < 0).any():
                 raise RuntimeError("hip abduction bodies not found")
             self._hip_body = jp.asarray(hip_body)
+            mj_data = base.mujoco.MjData(self._mj)
+            stand_key = base.mujoco.mj_name2id(
+                self._mj, base.mujoco.mjtObj.mjOBJ_KEY, "stand"
+            )
+            if stand_key >= 0:
+                base.mujoco.mj_resetDataKeyframe(self._mj, mj_data, stand_key)
+            mj_data.qpos[np.asarray(self._joint_qpos)] = np.asarray(
+                base.DEFAULT_POSE
+            )
+            base.mujoco.mj_kinematics(self._mj, mj_data)
+            torso_id = base.mujoco.mj_name2id(
+                self._mj, base.mujoco.mjtObj.mjOBJ_BODY, "torso"
+            )
+            torso_R = mj_data.xmat[torso_id].reshape(3, 3)
+            nom_feet_body = (
+                mj_data.site_xpos[np.asarray(self._foot_site)]
+                - mj_data.xpos[torso_id]
+            ) @ torso_R
+            self._nominal_foot_body = jp.asarray(
+                nom_feet_body, dtype=jp.float32
+            )
+
+        def _whole_body_com_vel(self, ps):
+            from brax import base as brax_base
+
+            masses = self.sys.body_mass[1:]
+            weights = masses / jp.maximum(jp.sum(masses), 1.0e-6)
+            xipos = getattr(ps, "xipos", None)
+            body_com_pos = xipos[1:] if xipos is not None else ps.xpos[1:]
+            offset = brax_base.Transform.create(pos=body_com_pos - ps.xpos[1:])
+            body_com_vel = offset.vmap().do(ps.xd).vel
+            return jp.sum(body_com_vel * weights[:, None], axis=0)
 
         def _sample_command(self, rng):
             if self._fixed_command is not None:
                 return self._fixed_command
-            keys = jax.random.split(rng, 8)
+            keys = jax.random.split(rng, 10)
             if train_speed_range is None:
                 speed = train_speeds[
                     jax.random.randint(
                         keys[0], (), 0, len(args.train_speeds)
                     )
                 ]
+                max_fwd_speed = jp.max(train_speeds)
             else:
                 speed = jax.random.uniform(
                     keys[0],
@@ -745,12 +1303,73 @@ def _run(args):
                     minval=train_speed_range[0],
                     maxval=train_speed_range[1],
                 )
+                max_fwd_speed = train_speed_range[1]
             straight = jp.array([speed, 0.0, 0.0])
             if self._stage == "straight":
                 stand = (
                     jax.random.uniform(keys[1]) < args.stand_probability
                 )
                 return jp.where(stand, jp.zeros(3), straight)
+
+            if args.omnidirectional_commands:
+                is_stand = jax.random.uniform(keys[1]) < args.stand_probability
+                mode_u = jax.random.uniform(keys[2])
+                turn_sign = jp.where(
+                    jax.random.bernoulli(keys[3]), 1.0, -1.0
+                )
+                lateral_sign = jp.where(
+                    jax.random.bernoulli(keys[4]), 1.0, -1.0
+                )
+                fwd_turn = jp.array(
+                    [
+                        jax.random.uniform(
+                            keys[5], (), minval=0.08, maxval=jp.maximum(0.25, 0.90 * max_fwd_speed)
+                        ),
+                        0.0,
+                        turn_sign
+                        * jax.random.uniform(
+                            keys[6], (), minval=0.15, maxval=0.85
+                        ),
+                    ]
+                )
+                inplace_turn = jp.array(
+                    [
+                        0.0,
+                        0.0,
+                        turn_sign
+                        * jax.random.uniform(
+                            keys[6], (), minval=0.25, maxval=0.90
+                        ),
+                    ]
+                )
+                reverse = jp.array(
+                    [
+                        -jax.random.uniform(
+                            keys[7], (), minval=0.10, maxval=0.35
+                        ),
+                        0.0,
+                        0.0,
+                    ]
+                )
+                omni = jp.array(
+                    [
+                        jax.random.uniform(
+                            keys[8], (), minval=-0.15, maxval=0.45
+                        ),
+                        lateral_sign
+                        * jax.random.uniform(
+                            keys[9], (), minval=0.06, maxval=0.22
+                        ),
+                        jax.random.uniform(
+                            keys[6], (), minval=-0.35, maxval=0.35
+                        ),
+                    ]
+                )
+                moving_cmd = jp.where(mode_u < 0.55, straight, fwd_turn)
+                moving_cmd = jp.where(mode_u < 0.73, moving_cmd, reverse)
+                moving_cmd = jp.where(mode_u < 0.85, moving_cmd, inplace_turn)
+                moving_cmd = jp.where(mode_u < 0.93, moving_cmd, omni)
+                return jp.where(is_stand, jp.zeros(3), moving_cmd)
 
             selector = jax.random.uniform(keys[1])
             turn_sign = jp.where(
@@ -805,6 +1424,23 @@ def _run(args):
             info["lateral_drift"] = jp.zeros(())
             info["path_origin_xy"] = state.pipeline_state.q[:2]
             info["front_hip_displacement_energy"] = jp.zeros(2)
+            init_joint_offset = (
+                state.pipeline_state.q[self._joint_qpos]
+                - base.DEFAULT_POSE
+            ).reshape((4, 3))
+            init_foot_pos, _ = self._feet(state.pipeline_state)
+            init_hip_pos = state.pipeline_state.xpos[self._hip_body]
+            init_leg_length = jp.linalg.norm(
+                init_foot_pos - init_hip_pos,
+                axis=1,
+            )
+            info["ema_joint_offset"] = init_joint_offset
+            info["ema_joint_var"] = jp.zeros((4, 3))
+            info["ema_leg_length"] = init_leg_length
+            info["ik_phase"] = jp.asarray(-1.0, dtype=jp.float32)
+            info["has_prev_step"] = jp.zeros((), dtype=jp.float32)
+            info["prev_q"] = state.pipeline_state.q
+            info["prev_cmd"] = state.info["command"]
             metrics = dict(state.metrics)
             metrics.update(
                 {
@@ -823,6 +1459,14 @@ def _run(args):
                     "fore_aft_pose_penalty": jp.zeros(()),
                     "front_rear_leg_length_error": jp.zeros(()),
                     "fore_aft_leg_length_penalty": jp.zeros(()),
+                    "lr_ema_pose_rms": jp.zeros(()),
+                    "lr_ema_pose_penalty": jp.zeros(()),
+                    "lr_ema_amp_rms": jp.zeros(()),
+                    "lr_ema_amp_penalty": jp.zeros(()),
+                    "four_leg_length_rms": jp.zeros(()),
+                    "four_leg_length_penalty": jp.zeros(()),
+                    "diag_foot_xz_rms": jp.zeros(()),
+                    "diag_foot_penalty": jp.zeros(()),
                     "physical_action_delta_rms": jp.zeros(()),
                     "action_rate_penalty": jp.zeros(()),
                     "stand_action_delta_rms": jp.zeros(()),
@@ -837,6 +1481,18 @@ def _run(args):
                     "stand_action_penalty": jp.zeros(()),
                     "stand_height_error": jp.zeros(()),
                     "stand_height_penalty": jp.zeros(()),
+                    "ik_joint_score": jp.zeros(()),
+                    "ik_foot_score": jp.zeros(()),
+                    "ik_contact_score": jp.zeros(()),
+                    "ik_orbit_reward": jp.zeros(()),
+                    "com_accel_rms": jp.zeros(()),
+                    "com_accel_penalty": jp.zeros(()),
+                    "torso_ang_accel_rms": jp.zeros(()),
+                    "torso_ang_accel_penalty": jp.zeros(()),
+                    "touchdown_impact_penalty": jp.zeros(()),
+                    "com_glide_reward": jp.zeros(()),
+                    "body_vz_abs": jp.zeros(()),
+                    "body_wxy_norm": jp.zeros(()),
                 }
             )
             return state.replace(info=info, metrics=metrics)
@@ -852,9 +1508,13 @@ def _run(args):
                 & moving
             ).astype(jp.float32)
             fore_aft_gate = (
-                (jp.abs(command[1]) < 0.005)
-                & (jp.abs(command[2]) < 0.005)
-            ).astype(jp.float32)
+                jp.ones(())
+                if args.axle_mean_balance
+                else (
+                    (jp.abs(command[1]) < 0.005)
+                    & (jp.abs(command[2]) < 0.005)
+                ).astype(jp.float32)
+            )
             yaw_rate = next_state.metrics["wz"]
             lateral_speed = next_state.metrics["vy"]
 
@@ -952,12 +1612,290 @@ def _run(args):
             )
             p_speed *= straight
             r_progress *= straight
-            joint_offset = (
+            inst_joint_offset = (
                 next_state.pipeline_state.q[self._joint_qpos]
                 - base.DEFAULT_POSE
             ).reshape((4, 3))
-            front_pose = jp.mean(joint_offset[:2, 1:3], axis=0)
-            rear_pose = jp.mean(joint_offset[2:, 1:3], axis=0)
+            foot_position, foot_velocity = self._feet(
+                next_state.pipeline_state
+            )
+            hip_position = next_state.pipeline_state.xpos[self._hip_body]
+            inst_leg_length = jp.linalg.norm(
+                foot_position - hip_position,
+                axis=1,
+            )
+            if args.fore_aft_ema_tau_s > 0.0:
+                ema_alpha = self.dt / (
+                    float(args.fore_aft_ema_tau_s) + self.dt
+                )
+                ema_joint_offset = (
+                    (1.0 - ema_alpha) * state.info["ema_joint_offset"]
+                    + ema_alpha * inst_joint_offset
+                )
+                ema_joint_var = (
+                    (1.0 - ema_alpha) * state.info["ema_joint_var"]
+                    + ema_alpha * jp.square(inst_joint_offset - ema_joint_offset)
+                )
+                ema_leg_length = (
+                    (1.0 - ema_alpha) * state.info["ema_leg_length"]
+                    + ema_alpha * inst_leg_length
+                )
+            else:
+                ema_joint_offset = inst_joint_offset
+                ema_joint_var = jp.zeros((4, 3))
+                ema_leg_length = inst_leg_length
+
+            if args.axle_mean_balance:
+                balance_joint_offset = inst_joint_offset
+                balance_leg_length = inst_leg_length
+            elif args.fore_aft_ema_tau_s > 0.0:
+                balance_joint_offset = jp.where(
+                    moving, ema_joint_offset, inst_joint_offset
+                )
+                balance_leg_length = jp.where(
+                    moving, ema_leg_length, inst_leg_length
+                )
+            else:
+                balance_joint_offset = inst_joint_offset
+                balance_leg_length = inst_leg_length
+
+            # Homologous left-right stride-averaged 3-joint (abd, hip, knee) mean & amplitude symmetry
+            lr_sym_gate = jp.clip(straight + stand, 0.0, 1.0)
+            lr_pose_target = jp.where(moving, ema_joint_offset, inst_joint_offset)
+            lr_ema_pose_rms = jp.sqrt(
+                0.5
+                * (
+                    jp.mean(jp.square(lr_pose_target[0] - lr_pose_target[1]))
+                    + jp.mean(jp.square(lr_pose_target[2] - lr_pose_target[3]))
+                )
+                + 1.0e-8
+            )
+            p_lr_ema_pose = (
+                args.lr_ema_pose_weight
+                * lr_sym_gate
+                * stability_error(
+                    lr_ema_pose_rms,
+                    args.lr_ema_pose_scale_rad,
+                )
+            )
+            joint_osc_rms = jp.sqrt(ema_joint_var + 1.0e-6)
+            lr_ema_amp_rms = jp.sqrt(
+                0.5
+                * (
+                    jp.mean(jp.square(joint_osc_rms[0] - joint_osc_rms[1]))
+                    + jp.mean(jp.square(joint_osc_rms[2] - joint_osc_rms[3]))
+                )
+                + 1.0e-8
+            )
+            p_lr_ema_amp = (
+                args.lr_ema_amp_weight
+                * straight
+                * stability_error(
+                    lr_ema_amp_rms,
+                    args.lr_ema_amp_scale_rad,
+                )
+            )
+
+            # 4-leg stride-averaged leg-length equality (blocks diagonal-stilt bifurcation!)
+            leg_len_target = jp.where(moving, ema_leg_length, inst_leg_length)
+            four_leg_length_rms = jp.sqrt(
+                jp.mean(jp.square(leg_len_target - jp.mean(leg_len_target)))
+                + 1.0e-8
+            )
+            p_four_leg_length = (
+                args.four_leg_length_weight
+                * lr_sym_gate
+                * stability_error(
+                    four_leg_length_rms,
+                    args.four_leg_length_scale_m,
+                )
+            )
+
+            # Coordinate-free torso-frame diagonal foot (dx, dz) synchronization on straight commands
+            inv_torso_rot = base.math.quat_inv(next_state.pipeline_state.x.rot[0])
+            rel_feet_world = (
+                foot_position - next_state.pipeline_state.x.pos[0][None, :]
+            )
+            feet_body = jax.vmap(lambda v: base.math.rotate(v, inv_torso_rot))(
+                rel_feet_world
+            )
+            foot_disp_xz = (feet_body - self._nominal_foot_body)[:, jp.array([0, 2])]
+            diag_foot_xz_rms = jp.sqrt(
+                0.5
+                * (
+                    jp.mean(jp.square(foot_disp_xz[0] - foot_disp_xz[3]))
+                    + jp.mean(jp.square(foot_disp_xz[1] - foot_disp_xz[2]))
+                )
+                + 1.0e-8
+            )
+            p_diag_foot = (
+                args.diag_foot_weight
+                * straight
+                * stability_error(
+                    diag_foot_xz_rms,
+                    args.diag_foot_scale_m,
+                )
+            )
+            if args.ik_gait_style is not None and (
+                args.ik_joint_weight > 0.0
+                or args.ik_foot_weight > 0.0
+                or args.ik_contact_weight > 0.0
+            ):
+                phase_cont = (
+                    (state.info["has_prev_step"] > 0.5)
+                    & (
+                        jp.max(
+                            jp.abs(
+                                state.pipeline_state.q - state.info["prev_q"]
+                            )
+                        )
+                        < 1.0e-4
+                    )
+                    & (~jp.any(command != state.info["prev_cmd"]))
+                    & moving
+                )
+                prev_ik_phase = (
+                    jp.where(
+                        phase_cont,
+                        state.info["ik_phase"],
+                        jp.asarray(-1.0, dtype=jp.float32),
+                    )
+                    if args.ik_pll_lock
+                    else None
+                )
+                ik_terms = causal_phase_matched_gait_terms(
+                    jp,
+                    q_prev=state.pipeline_state.q[self._joint_qpos],
+                    qd_prev=state.pipeline_state.qd[self._joint_dof],
+                    q_next=next_state.pipeline_state.q[self._joint_qpos],
+                    feet_body_next=feet_body,
+                    contact_next=next_state.info["last_contact"].astype(
+                        jp.float32
+                    ),
+                    command=command,
+                    dt_s=self.dt,
+                    style=GAIT_STYLE_PRESETS[args.ik_gait_style],
+                    joint_sigma_rad=float(args.ik_joint_sigma_rad),
+                    foot_sigma_m=float(args.ik_foot_sigma_m),
+                    prev_phase=prev_ik_phase,
+                )
+                moving_f = moving.astype(jp.float32)
+                ik_joint_score = ik_terms["joint_score"]
+                ik_foot_score = ik_terms["foot_score"]
+                ik_contact_score = ik_terms["contact_score"]
+                r_ik_orbit = moving_f * (
+                    float(args.ik_joint_weight) * ik_joint_score
+                    + float(args.ik_foot_weight) * ik_foot_score
+                    + float(args.ik_contact_weight) * ik_contact_score
+                )
+                next_ik_phase = jp.where(
+                    (next_state.done > 0.0)
+                    | (~moving)
+                    | jp.any(next_state.info["command"] != command),
+                    jp.asarray(-1.0, dtype=jp.float32),
+                    ik_terms["target_phase"],
+                )
+            else:
+                ik_joint_score = jp.zeros(())
+                ik_foot_score = jp.zeros(())
+                ik_contact_score = jp.zeros(())
+                r_ik_orbit = jp.zeros(())
+                next_ik_phase = jp.asarray(-1.0, dtype=jp.float32)
+
+            # Whole-body Center-of-Mass (xipos) & torso 6-DOF glide stabilization (Walk V8)
+            com_vel_prev = self._whole_body_com_vel(state.pipeline_state)
+            com_vel_next = self._whole_body_com_vel(next_state.pipeline_state)
+            com_accel_world = (com_vel_next - com_vel_prev) / self.dt
+            com_accel_b = base.math.rotate(com_accel_world, inv_torso_rot)
+            com_accel_rms = jp.sqrt(
+                jp.mean(
+                    jp.square(
+                        com_accel_b
+                        * jp.array([1.1, 1.1, 1.0], dtype=jp.float32)
+                    )
+                )
+                + 1.0e-8
+            )
+            p_com_accel = float(
+                args.com_accel_weight
+            ) * bounded_normalized_square(
+                jp,
+                com_accel_rms,
+                float(args.com_accel_scale_m_s2),
+                maximum=3.0,
+            )
+
+            inv_prev_torso_rot = base.math.quat_inv(
+                state.pipeline_state.x.rot[0]
+            )
+            torso_ang_prev = base.math.rotate(
+                state.pipeline_state.xd.ang[0], inv_prev_torso_rot
+            )
+            torso_ang_curr = base.math.rotate(
+                next_state.pipeline_state.xd.ang[0], inv_torso_rot
+            )
+            torso_ang_accel = (torso_ang_curr - torso_ang_prev) / self.dt
+            torso_ang_accel_rms = jp.sqrt(
+                jp.mean(
+                    jp.square(
+                        torso_ang_accel
+                        * jp.array([1.0, 1.0, 0.45], dtype=jp.float32)
+                    )
+                )
+                + 1.0e-8
+            )
+            p_torso_ang_accel = float(
+                args.torso_ang_accel_weight
+            ) * bounded_normalized_square(
+                jp,
+                torso_ang_accel_rms,
+                float(args.torso_ang_accel_scale_rad_s2),
+                maximum=3.0,
+            )
+
+            foot_ground_z = self._ground_height(foot_position[:, :2])
+            foot_clear = jp.maximum(
+                0.0, foot_position[:, 2] - base.FOOT_R - foot_ground_z
+            )
+            near_td = jp.exp(-foot_clear / 0.016)
+            downward_vz = jp.minimum(foot_velocity[:, 2], 0.0)
+            p_touchdown_impact = float(args.touchdown_impact_weight) * jp.minimum(
+                jp.sum(jp.square(downward_vz) * near_td), 2.5
+            )
+
+            lin_b_curr = base.math.rotate(
+                next_state.pipeline_state.xd.vel[0], inv_torso_rot
+            )
+            body_vz_abs = jp.abs(lin_b_curr[2])
+            body_wxy_norm = jp.sqrt(
+                jp.sum(jp.square(torso_ang_curr[:2])) + 1.0e-8
+            )
+            cmd_lin_norm = jp.linalg.norm(command[:2])
+            cmd_wz_abs = jp.abs(command[2])
+            lin_frac = jp.sum(lin_b_curr[:2] * command[:2]) / jp.maximum(
+                jp.square(cmd_lin_norm), 1.0e-4
+            )
+            ang_frac = (torso_ang_curr[2] * command[2]) / jp.maximum(
+                jp.square(cmd_wz_abs), 1.0e-4
+            )
+            speed_gate = jp.clip(
+                jp.where(cmd_lin_norm >= 0.08, lin_frac, ang_frac),
+                0.0,
+                1.0,
+            )
+            glide_score = (
+                1.0 / (1.0 + jp.square(body_vz_abs / 0.08))
+                + 1.0 / (1.0 + jp.square(body_wxy_norm / 0.45))
+                + 1.0 / (1.0 + jp.square(com_accel_rms / 3.2))
+            ) / 3.0
+            r_com_glide = (
+                float(args.com_glide_weight)
+                * moving.astype(jp.float32)
+                * speed_gate
+                * glide_score
+            )
+            front_pose = jp.mean(balance_joint_offset[:2, 1:3], axis=0)
+            rear_pose = jp.mean(balance_joint_offset[2:, 1:3], axis=0)
             front_rear_pose_rms = jp.sqrt(
                 jp.mean(jp.square(front_pose - rear_pose)) + 1.0e-8
             )
@@ -969,16 +1907,26 @@ def _run(args):
                     args.fore_aft_pose_scale_rad,
                 )
             )
-            foot_position, _ = self._feet(next_state.pipeline_state)
-            hip_position = next_state.pipeline_state.xpos[self._hip_body]
-            leg_length = jp.linalg.norm(
-                foot_position - hip_position,
-                axis=1,
-            )
-            front_rear_leg_length_error = jp.sqrt(
-                jp.mean(jp.square(leg_length[:2] - leg_length[2:]))
+            pairwise_leg_length_error = jp.sqrt(
+                jp.mean(
+                    jp.square(
+                        balance_leg_length[:2] - balance_leg_length[2:]
+                    )
+                )
                 + 1.0e-8
             )
+            if args.axle_mean_balance:
+                axle_leg_length_error = jp.abs(
+                    jp.mean(inst_leg_length[:2])
+                    - jp.mean(inst_leg_length[2:])
+                )
+                front_rear_leg_length_error = jp.where(
+                    moving,
+                    axle_leg_length_error,
+                    pairwise_leg_length_error,
+                )
+            else:
+                front_rear_leg_length_error = pairwise_leg_length_error
             p_fore_aft_leg_length = (
                 args.fore_aft_leg_length_weight
                 * fore_aft_gate
@@ -987,7 +1935,7 @@ def _run(args):
                     args.fore_aft_leg_length_scale_m,
                 )
             )
-            front_hip_displacement = joint_offset[:2, 1]
+            front_hip_displacement = inst_joint_offset[:2, 1]
             response_alpha = 0.04
             front_hip_energy = (
                 (1.0 - response_alpha)
@@ -1057,7 +2005,7 @@ def _run(args):
                 normalized_action_rms,
             )
             stand_height_error = jp.abs(
-                next_state.pipeline_state.q[2] - self._nom_h
+                next_state.metrics["base_clearance"] - self._nom_h
             )
             p_action_rate = (
                 args.action_rate_weight
@@ -1115,12 +2063,34 @@ def _run(args):
                 )
             )
             front_hip_energy *= 1.0 - next_state.done
+            ema_joint_offset = jp.where(
+                next_state.done > 0.0,
+                inst_joint_offset,
+                ema_joint_offset,
+            )
+            ema_joint_var = jp.where(
+                next_state.done > 0.0,
+                jp.zeros((4, 3)),
+                ema_joint_var,
+            )
+            ema_leg_length = jp.where(
+                next_state.done > 0.0,
+                inst_leg_length,
+                ema_leg_length,
+            )
             info = dict(next_state.info)
             info["heading_drift"] = heading_drift
             info["heading_origin_yaw"] = heading_origin_yaw
             info["lateral_drift"] = lateral_drift
             info["path_origin_xy"] = path_origin_xy
             info["front_hip_displacement_energy"] = front_hip_energy
+            info["ema_joint_offset"] = ema_joint_offset
+            info["ema_joint_var"] = ema_joint_var
+            info["ema_leg_length"] = ema_leg_length
+            info["ik_phase"] = next_ik_phase
+            info["has_prev_step"] = (1.0 - next_state.done).astype(jp.float32)
+            info["prev_q"] = next_state.pipeline_state.q
+            info["prev_cmd"] = command
             metrics = dict(next_state.metrics)
             metrics.update(
                 {
@@ -1145,6 +2115,14 @@ def _run(args):
                     "fore_aft_leg_length_penalty": (
                         p_fore_aft_leg_length
                     ),
+                    "lr_ema_pose_rms": lr_ema_pose_rms,
+                    "lr_ema_pose_penalty": p_lr_ema_pose,
+                    "lr_ema_amp_rms": lr_ema_amp_rms,
+                    "lr_ema_amp_penalty": p_lr_ema_amp,
+                    "four_leg_length_rms": four_leg_length_rms,
+                    "four_leg_length_penalty": p_four_leg_length,
+                    "diag_foot_xz_rms": diag_foot_xz_rms,
+                    "diag_foot_penalty": p_diag_foot,
                     "physical_action_delta_rms": (
                         physical_action_delta_rms
                     ),
@@ -1173,11 +2151,28 @@ def _run(args):
                     "stand_action_penalty": p_stand_action,
                     "stand_height_error": stand * stand_height_error,
                     "stand_height_penalty": p_stand_height,
+                    "ik_joint_score": ik_joint_score,
+                    "ik_foot_score": ik_foot_score,
+                    "ik_contact_score": ik_contact_score,
+                    "ik_orbit_reward": r_ik_orbit,
+                    "com_accel_rms": com_accel_rms,
+                    "com_accel_penalty": p_com_accel,
+                    "torso_ang_accel_rms": torso_ang_accel_rms,
+                    "torso_ang_accel_penalty": p_torso_ang_accel,
+                    "touchdown_impact_penalty": p_touchdown_impact,
+                    "com_glide_reward": r_com_glide,
+                    "body_vz_abs": body_vz_abs,
+                    "body_wxy_norm": body_wxy_norm,
                 }
             )
             total_reward = (
                 next_state.reward
                 + r_progress
+                + r_ik_orbit
+                + r_com_glide
+                - p_com_accel
+                - p_torso_ang_accel
+                - p_touchdown_impact
                 - p_yaw
                 - p_lateral
                 - p_heading
@@ -1186,6 +2181,10 @@ def _run(args):
                 - p_front_hip_response
                 - p_fore_aft_pose
                 - p_fore_aft_leg_length
+                - p_lr_ema_pose
+                - p_lr_ema_amp
+                - p_four_leg_length
+                - p_diag_foot
                 - p_action_rate
                 - p_stand_action_rate
                 - p_stand_joint_velocity
@@ -1228,6 +2227,7 @@ def _run(args):
             stage=args.command_stage,
             fixed_command=(speed, 0.0, 0.0),
             training=False,
+            terrain=False,
             deploy_dr=(
                 use_domain_randomization
                 and args.selection_deploy_perturbations
@@ -1244,6 +2244,7 @@ def _run(args):
         stage=args.command_stage,
         fixed_command=(0.0, 0.0, 0.0),
         training=False,
+        terrain=False,
         deploy_dr=(
             use_domain_randomization
             and args.selection_deploy_perturbations
@@ -1253,6 +2254,25 @@ def _run(args):
             if args.selection_deploy_perturbations
             else 0.0
         ),
+    )
+    terrain_eval_env = (
+        DeployEnvV2(
+            stage=args.command_stage,
+            fixed_command=(0.35, 0.0, 0.0),
+            training=False,
+            terrain=True,
+            deploy_dr=(
+                use_domain_randomization
+                and args.selection_deploy_perturbations
+            ),
+            observation_noise=(
+                args.observation_noise
+                if args.selection_deploy_perturbations
+                else 0.0
+            ),
+        )
+        if base.TERRAIN
+        else None
     )
 
     if args.mode == "probe":
@@ -1332,6 +2352,23 @@ def _run(args):
         "stage": args.stage,
         "command_stage": args.command_stage,
         "terrain_max_height_m": args.terrain_max_height,
+        "terrain_slope_max_deg": args.terrain_slope_max_deg,
+        "terrain_slope_probability": args.terrain_slope_probability,
+        "fore_aft_ema_tau_s": args.fore_aft_ema_tau_s,
+        "action_accel_weight": args.action_accel_weight,
+        "quadratic_action_rate_weight": args.quadratic_action_rate_weight,
+        "trot_phase_weight": args.trot_phase_weight,
+        "cycle_balance_weight": args.cycle_balance_weight,
+        "min_cycle_s": args.min_cycle_s,
+        "min_swing_s": args.min_swing_s,
+        "air_time_target_s": args.air_time_target_s,
+        "air_time_weight": args.air_time_weight,
+        "short_air_penalty_weight": args.short_air_penalty_weight,
+        "short_air_min_s": args.short_air_min_s,
+        "joint_velocity_weight": args.joint_velocity_weight,
+        "command_aligned_lift": args.command_aligned_lift,
+        "omnidirectional_commands": args.omnidirectional_commands,
+        "v5_selection_metrics": args.v5_selection_metrics,
         "collision_model": args.collision_model,
         "seed": args.seed,
         "values": args.values,
@@ -1511,6 +2548,11 @@ def _run(args):
                 (jax.jit(env.reset), jax.jit(env.step))
                 for env in selection_eval_envs
             )
+            if terrain_eval_env is not None:
+                eval_cache["terrain"] = (
+                    jax.jit(terrain_eval_env.reset),
+                    jax.jit(terrain_eval_env.step),
+                )
         steps = max(
             int(round(args.selection_duration_s / float(eval_env.dt))),
             1,
@@ -1529,7 +2571,14 @@ def _run(args):
         stand_front_rear_pose_rms = 0.0
         stand_front_rear_leg_length_error = 0.0
         stand_height_std = 0.0
-        if args.v3_selection_metrics or args.v4_selection_metrics:
+        if (
+            args.v3_selection_metrics
+            or args.v4_selection_metrics
+            or args.v5_selection_metrics
+            or args.v6_selection_metrics
+            or args.v7_selection_metrics
+            or args.v8_selection_metrics
+        ):
             stand_state = eval_cache["stand_reset"](
                 jax.random.PRNGKey(args.seed + 193)
             )
@@ -1581,7 +2630,7 @@ def _run(args):
                         )
                     )
                     stand_heights.append(
-                        float(stand_state.pipeline_state.q[2])
+                        float(stand_state.metrics["base_clearance"])
                     )
                 if bool(stand_state.done):
                     break
@@ -1659,7 +2708,41 @@ def _run(args):
                 else float("nan")
             )
 
+        terrain_survival = 1.0
+        terrain_hf_energy = 0.0
+        if terrain_eval_env is not None and (
+            args.v5_selection_metrics
+            or args.v6_selection_metrics
+            or args.v7_selection_metrics
+            or args.v8_selection_metrics
+        ):
+            t_reset, t_step = eval_cache["terrain"]
+            t_state = t_reset(jax.random.PRNGKey(args.seed + 307))
+            t_key = jax.random.PRNGKey(args.seed + 308)
+            t_joints = []
+            t_completed = 0
+            for index in range(steps):
+                t_key, action_key = jax.random.split(t_key)
+                t_action = eval_cache["act"](params, t_state.obs, action_key)
+                t_state = t_step(t_state, t_action)
+                t_completed += 1
+                if index >= warmup:
+                    t_joints.append(
+                        np.asarray(t_state.pipeline_state.q)[
+                            np.asarray(terrain_eval_env._joint_qpos)
+                        ]
+                    )
+                if bool(t_state.done):
+                    break
+            terrain_survival = t_completed / steps
+            if len(t_joints) >= 16:
+                terrain_hf_energy = joint_hf_energy_fraction(
+                    np.asarray(t_joints),
+                    float(terrain_eval_env.dt),
+                )
+
         reports = []
+        action_scale_np = np.asarray(base.ACTION_SCALE)
         for speed_index, (speed, env) in enumerate(
             zip(args.selection_speeds, selection_eval_envs)
         ):
@@ -1677,6 +2760,10 @@ def _run(args):
             all_yaw_rates = []
             moving_pose_errors = []
             moving_leg_length_errors = []
+            moving_ik_scores = []
+            moving_vz_values = []
+            moving_wxy_values = []
+            moving_acom_values = []
             key = jax.random.PRNGKey(
                 args.seed + 92 + speed_index * 17
             )
@@ -1711,6 +2798,22 @@ def _run(args):
                             ]
                         )
                     )
+                    moving_ik_scores.append(
+                        0.5
+                        * (
+                            float(state.metrics["ik_joint_score"])
+                            + float(state.metrics["ik_foot_score"])
+                        )
+                    )
+                    moving_vz_values.append(
+                        float(state.metrics["body_vz_abs"])
+                    )
+                    moving_wxy_values.append(
+                        float(state.metrics["body_wxy_norm"])
+                    )
+                    moving_acom_values.append(
+                        float(state.metrics["com_accel_rms"])
+                    )
                 if bool(state.done):
                     break
 
@@ -1734,8 +2837,17 @@ def _run(args):
                 measured_amplitude_ratio = float(
                     joint_amplitude[4] / max(joint_amplitude[1], 1.0e-9)
                 )
+                rear_hip_amp = float(
+                    0.5 * (joint_amplitude[7] + joint_amplitude[10])
+                )
             else:
                 measured_amplitude_ratio = float("nan")
+                rear_hip_amp = 0.0
+            mean_ik_orbit_score = (
+                float(np.mean(moving_ik_scores))
+                if moving_ik_scores
+                else 0.0
+            )
             moving_front_rear_pose_rms = (
                 float(np.sqrt(np.mean(np.square(moving_pose_errors))))
                 if moving_pose_errors
@@ -1750,10 +2862,48 @@ def _run(args):
                 if moving_leg_length_errors
                 else float("nan")
             )
+            if len(action_array) >= 3:
+                physical_action_accel = np.diff(
+                    action_array * action_scale_np,
+                    n=2,
+                    axis=0,
+                )
+                moving_action_accel_rms = float(
+                    np.sqrt(np.mean(np.square(physical_action_accel)))
+                )
+            else:
+                moving_action_accel_rms = 0.0
+            flat_hf_energy = (
+                joint_hf_energy_fraction(joint_array, float(env.dt))
+                if len(joint_array) >= 16
+                else 0.0
+            )
+            moving_hf_energy = max(flat_hf_energy, terrain_hf_energy)
+            lr_mean_rms, lr_amp_rms = (
+                homologous_lr_joint_metrics(joint_array)
+                if len(joint_array) >= 4
+                else (float("nan"), float("nan"))
+            )
+            moving_vz_rms = (
+                float(np.sqrt(np.mean(np.square(moving_vz_values))))
+                if moving_vz_values
+                else float("nan")
+            )
+            moving_wxy_rms = (
+                float(np.sqrt(np.mean(np.square(moving_wxy_values))))
+                if moving_wxy_values
+                else float("nan")
+            )
+            moving_acom_rms = (
+                float(np.sqrt(np.mean(np.square(moving_acom_values))))
+                if moving_acom_values
+                else float("nan")
+            )
             report = DeployEvaluation(
                 survived_fraction=min(
                     completed / steps,
                     stand_survival,
+                    terrain_survival,
                 ),
                 command_speed_m_s=float(speed),
                 forward_speed_m_s=(
@@ -1801,6 +2951,15 @@ def _run(args):
                     stand_body_linear_velocity_rms
                 ),
                 stand_height_std_m=stand_height_std,
+                moving_action_accel_rms_rad=moving_action_accel_rms,
+                moving_hf_energy_fraction=moving_hf_energy,
+                lr_joint_mean_rms_rad=lr_mean_rms,
+                lr_joint_amp_rms_rad=lr_amp_rms,
+                rear_hip_amp_rad=rear_hip_amp,
+                ik_orbit_score=mean_ik_orbit_score,
+                moving_vz_rms_m_s=moving_vz_rms,
+                moving_roll_pitch_rate_rms_rad_s=moving_wxy_rms,
+                moving_com_accel_rms_m_s2=moving_acom_rms,
             )
             reports.append(report)
             print(
@@ -1812,18 +2971,50 @@ def _run(args):
                 f"wz={report.yaw_rate_rad_s:+.3f} "
                 f"heading={report.heading_change_rad:+.3f} "
                 f"drift={report.lateral_drift_m:+.3f}m "
-                f"hip measured={report.front_hip_measured_amplitude_ratio:.3f} "
+                f"lr_mean={report.lr_joint_mean_rms_rad:.3f} "
+                f"lr_amp={report.lr_joint_amp_rms_rad:.3f} "
+                f"r_hip={report.rear_hip_amp_rad:.3f} "
+                f"ik={report.ik_orbit_score:.3f} "
+                f"vz={report.moving_vz_rms_m_s:.3f} "
+                f"wxy={report.moving_roll_pitch_rate_rms_rad_s:.3f} "
+                f"acom={report.moving_com_accel_rms_m_s2:.2f} "
                 f"pose={report.front_rear_pose_rms_rad:.3f} "
-                f"leg={report.front_rear_leg_length_error_m:.4f}m",
+                f"leg={report.front_rear_leg_length_error_m:.4f}m "
+                f"hf={report.moving_hf_energy_fraction:.1%} "
+                f"d2a={report.moving_action_accel_rms_rad:.4f}",
                 flush=True,
             )
 
-        if args.v4_selection_metrics:
-            rank = deploy_checkpoint_rank_v4(reports)
+        if (
+            args.v8_selection_metrics
+            or args.v7_selection_metrics
+            or args.v6_selection_metrics
+            or args.v5_selection_metrics
+            or args.v4_selection_metrics
+        ):
+            rank = (
+                deploy_checkpoint_rank_v8(reports)
+                if args.v8_selection_metrics
+                else (
+                    deploy_checkpoint_rank_v7(reports)
+                    if args.v7_selection_metrics
+                    else (
+                        deploy_checkpoint_rank_v6(reports)
+                        if args.v6_selection_metrics
+                        else (
+                            deploy_checkpoint_rank_v5(reports)
+                            if args.v5_selection_metrics
+                            else deploy_checkpoint_rank_v4(reports)
+                        )
+                    )
+                )
+            )
             report_result = reports
             row = {
                 "step": int(step),
                 "speed_reports": [asdict(report) for report in reports],
+                "terrain_survival": terrain_survival,
+                "terrain_hf_energy_fraction": terrain_hf_energy,
                 "rank": list(rank),
             }
             print(
@@ -1834,7 +3025,9 @@ def _run(args):
                 f"qd={stand_joint_velocity_rms:.4f} "
                 f"omega={stand_body_angular_velocity_rms:.4f} "
                 f"linear={stand_body_linear_velocity_rms:.4f} "
-                f"height_std={stand_height_std:.5f}",
+                f"height_std={stand_height_std:.5f} "
+                f"rough_surv={terrain_survival:.1%} "
+                f"rough_hf={terrain_hf_energy:.1%}",
                 flush=True,
             )
         else:
@@ -1926,8 +3119,8 @@ def _run(args):
             activation=base.ACTIVATION,
         ),
         "randomization_fn": (
-            base.deploy_domain_randomize
-            if use_domain_randomization
+            base.randomize_deploy_system
+            if (use_domain_randomization or base.TERRAIN)
             else None
         ),
         "policy_params_fn": policy_params_fn,
@@ -1947,6 +3140,8 @@ def _run(args):
     with actor_mirror_consistency_scope(
         ppo_losses,
         weight=args.mirror_weight,
+        fb_weight=args.fb_mirror_weight,
+        bidirectional=args.bidirectional_mirror,
         array_module=jp,
         stop_gradient=jax.lax.stop_gradient,
         action_scale=(

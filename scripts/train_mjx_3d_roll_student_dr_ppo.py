@@ -101,7 +101,7 @@ def parse_args(argv=None):
         "--abduction-action-scale",
         type=float,
         default=0.0,
-        help="optional small abduction action scale in radians around baked +-10 deg (e.g. 0.07; max 0.105)",
+        help="optional small abduction action scale in radians around baked +-10 deg (e.g. 0.13; max 0.15)",
     )
     parser.add_argument(
         "--restore-ppo",
@@ -189,6 +189,23 @@ def parse_args(argv=None):
                         help="asymmetric penalty multiplier when smoothed forward speed exceeds command")
     parser.add_argument("--yaw-tracking-weight", type=float,
                         help="override command-conditioned yaw tracking reward weight")
+    parser.add_argument("--yaw-rate-command-huber-weight", type=float, default=None,
+                        help="Huber/bounded-linear turning-rate tracking penalty weight (strong large-turn gradient)")
+    parser.add_argument("--yaw-rate-command-sigma", type=float, default=None,
+                        help="turning-rate tracking sigma in rad/s (default 0.05)")
+    parser.add_argument("--use-smoothed-yaw-rate", action=argparse.BooleanOptionalAction, default=None,
+                        help="track cycle-smoothed rolling-axis heading rate instead of raw 20ms difference")
+    parser.add_argument("--turning-forward-velocity-scale", type=float, default=None,
+                        help="fraction of forward-velocity tracking retained during turns (0..1)")
+    parser.add_argument("--turning-camber-per-rad-s", type=float, default=None,
+                        help="camber lean allowance (rad per rad/s of yaw_cmd) exempt from axis_tilt penalty during turns")
+    parser.add_argument("--turning-max-camber-rad", type=float, default=None,
+                        help="ceiling on camber lean allowance during turns (rad)")
+    parser.add_argument("--slope-angle-range-deg", type=float, nargs=2, default=(0.0, 0.0),
+                        metavar=("MIN_DEG", "MAX_DEG"),
+                        help="SE(3)-consistent slope gravity randomization range in degrees (negative=downhill, positive=uphill)")
+    parser.add_argument("--slope-probability", type=float, default=0.0,
+                        help="fraction of parallel rolling lanes receiving randomized slopes")
     parser.add_argument("--yaw-cost-weight", type=float, default=None,
                         help="straight-line Huber yaw heading penalty weight")
     parser.add_argument("--lateral-drift-cost-weight", type=float, default=None,
@@ -201,6 +218,8 @@ def parse_args(argv=None):
                         help="probability of forcing a lower initial speed command on snapshot reset")
     parser.add_argument("--deceleration-recipe", action="store_true",
                         help="apply Step 1 variable-command + Huber overspeed penalty + active deceleration defaults")
+    parser.add_argument("--full-spectrum-v7-recipe", action="store_true",
+                        help="apply Roll V7 full-spectrum (0.35-1.25 m/s, +-0.40 rad/s turning, camber lean, slope braking, 12-DoF mirror) defaults")
     parser.add_argument("--observation-noise-scale", type=float, default=1.0)
     parser.add_argument("--learning-rate", type=float, default=1.0e-4)
     parser.add_argument("--learning-rate-schedule", choices=("none", "adaptive_kl"), default="none",
@@ -260,6 +279,88 @@ def parse_args(argv=None):
         return any(tok == flag or tok.startswith(flag + "=") for tok in raw_argv)
 
     args = parser.parse_args(raw_argv)
+    if args.full_spectrum_v7_recipe:
+        args.command_conditioned = True
+        if not _flag_set("--forward-command-min-m-s"):
+            args.forward_command_min_m_s = 0.35
+        if not _flag_set("--forward-command-max-m-s"):
+            args.forward_command_max_m_s = 1.25
+        if not _flag_set("--turn-command-min-rad-s"):
+            args.turn_command_min_rad_s = 0.05
+        if not _flag_set("--turn-command-max-rad-s"):
+            args.turn_command_max_rad_s = 0.40
+        if not _flag_set("--turn-command-straight-fraction"):
+            args.turn_command_straight_fraction = 0.40
+        if not _flag_set("--forward-velocity-frame"):
+            args.forward_velocity_frame = "heading"
+        if not _flag_set("--command-interval-s"):
+            args.command_interval_s = 2.5
+        if args.roll_progress_weight is None:
+            args.roll_progress_weight = 0.0
+        if args.forward_tracking_weight is None:
+            args.forward_tracking_weight = 8.0
+        if args.forward_velocity_huber_weight is None:
+            args.forward_velocity_huber_weight = 1.0
+        if args.forward_velocity_sigma is None:
+            args.forward_velocity_sigma = 0.12
+        if args.use_smoothed_forward_velocity is None:
+            args.use_smoothed_forward_velocity = True
+        if args.overspeed_huber_multiplier is None:
+            args.overspeed_huber_multiplier = 2.5
+        if args.yaw_tracking_weight is None:
+            args.yaw_tracking_weight = 6.0
+        if args.yaw_rate_command_huber_weight is None:
+            args.yaw_rate_command_huber_weight = 1.5
+        if args.yaw_rate_command_sigma is None:
+            args.yaw_rate_command_sigma = 0.10
+        if args.use_smoothed_yaw_rate is None:
+            args.use_smoothed_yaw_rate = True
+        if args.turning_forward_velocity_scale is None:
+            args.turning_forward_velocity_scale = 0.75
+        if args.turning_camber_per_rad_s is None:
+            args.turning_camber_per_rad_s = 0.55
+        if args.turning_max_camber_rad is None:
+            args.turning_max_camber_rad = 0.26
+        if args.yaw_cost_weight is None:
+            args.yaw_cost_weight = 1.5
+        if args.lateral_drift_cost_weight is None:
+            args.lateral_drift_cost_weight = 1.5
+        if not _flag_set("--mirror-weight"):
+            args.mirror_weight = 0.20
+        if not _flag_set("--abduction-action-scale"):
+            args.abduction_action_scale = 0.13
+        if args.deceleration_command_probability is None:
+            args.deceleration_command_probability = 0.30
+        args.resample_commands_on_reset = True
+        if not _flag_set("--student-anchor-weight"):
+            args.student_anchor_weight = 0.0
+        if not _flag_set("--handoff-speed-slew-m-s2"):
+            args.handoff_speed_slew_m_s2 = 0.0
+        if not _flag_set("--slope-angle-range-deg"):
+            args.slope_angle_range_deg = (-8.0, 4.5)
+        if not _flag_set("--slope-probability"):
+            args.slope_probability = 0.45
+        if not _flag_set("--learning-rate-schedule"):
+            args.learning_rate_schedule = "none" if args.critic_only else "adaptive_kl"
+        if not _flag_set("--desired-kl"):
+            args.desired_kl = 0.01
+        if not _flag_set("--learning-rate"):
+            args.learning_rate = 3.0e-4 if args.critic_only else 1.0e-4
+        if not _flag_set("--initial-policy-std"):
+            args.initial_policy_std = 0.04
+        if not _flag_set("--clipping-epsilon"):
+            args.clipping_epsilon = 0.10
+        if not _flag_set("--entropy-cost"):
+            args.entropy_cost = 0.0
+        if not _flag_set("--updates-per-batch"):
+            args.updates_per_batch = 2
+        if not _flag_set("--reward-scaling"):
+            args.reward_scaling = 0.1
+        if not _flag_set("--bootstrap-on-timeout") and not _flag_set("--no-bootstrap-on-timeout"):
+            if abs(args.reward_scaling - 1.0) > 1e-12:
+                args.bootstrap_on_timeout = False
+        if args.reset_policy_std is None:
+            args.reset_policy_std = not (args.critic_only or args.eval_only)
     if args.deceleration_recipe:
         if not _flag_set("--command-interval-s"):
             args.command_interval_s = 2.5
@@ -307,8 +408,13 @@ def parse_args(argv=None):
         args.deceleration_command_probability = 0.0
     if args.steering_calibration is not None and not args.command_conditioned:
         parser.error("--steering-calibration requires --command-conditioned")
-    if not 0.0 <= args.abduction_action_scale <= 0.105:
-        parser.error("--abduction-action-scale must be in [0.0, 0.105] rad")
+    if not 0.0 <= args.abduction_action_scale <= 0.15:
+        parser.error("--abduction-action-scale must be in [0.0, 0.15] rad")
+    if args.full_spectrum_v7_recipe and not _flag_set("--handoff-initial-speed-max-m-s"):
+        args.handoff_initial_speed_max_m_s = max(
+            args.handoff_initial_speed_max_m_s,
+            args.forward_command_max_m_s,
+        )
     if args.fixed_eval_envs is None:
         args.fixed_eval_envs = 64 if args.dr_strength == 0 else 0
     if args.rolling_snapshots is None:
@@ -533,6 +639,121 @@ def rolling_actor_mirror_scope(
         loss_module.compute_ppo_loss = original
 
 
+def recondition_student_for_12dof_full_spectrum(
+    mean_np: np.ndarray,
+    std_np: np.ndarray,
+    student_actor_params: dict,
+    *,
+    enable_abduction: bool = True,
+    full_spectrum: bool = True,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Affinely recondition an 8-DoF Student normalizer and hidden_0 for 12-DoF V7 PPO.
+
+    Preserves exact 8-DoF deterministic predictions on canonical inputs while:
+    1. Zeroing untouched random Glorot hidden_0 rows on dead 8-DoF channels
+       (cmd_vy, desired_z, and prev_act_abd) after folding their canonical
+       constant contributions into hidden_0 bias, preventing 1/0.001 = 1000x
+       abduction exploration-noise blowup and uninitialized history saturation.
+    2. Symmetrizing L/R normalizer statistics so normalization commutes exactly
+       with mirror_deploy_observation.
+    3. Applying well-conditioned scale floors for full-spectrum speed/turn
+       commands, camber gravity, and abduction feedback via exact affine
+       rescaling of active hidden_0 rows.
+    """
+    mean_arr = np.asarray(mean_np, dtype=np.float64)
+    std_arr = np.asarray(std_np, dtype=np.float64)
+    if mean_arr.shape != (ROLLING_DEPLOY_OBSERVATION_SIZE_3D,):
+        raise ValueError("Student normalizer must contain a 720-value mean")
+    if std_arr.shape != mean_arr.shape or not np.all(
+        np.isfinite(std_arr) & (std_arr > 0.0)
+    ):
+        raise ValueError("Student normalizer std must be 720 positive values")
+
+    old_mean = mean_arr.reshape(20, 36)
+    old_std = std_arr.reshape(20, 36)
+    new_mean = old_mean.copy()
+    new_std = old_std.copy()
+
+    # Signed lateral channels flip sign under mirror_deploy_observation -> mean must be 0.
+    new_mean[:, [0, 2, 4, 7, 8, 10]] = 0.0
+    # Canonical constants for dead 8-DoF channels (desired_world_z = [0, 0, 1], prev_act_abd = 0).
+    new_mean[:, 9] = np.where(old_std[:, 9] <= 0.005, 0.0, new_mean[:, 9])
+    new_mean[:, 11] = np.where(old_std[:, 11] <= 0.005, 1.0, new_mean[:, 11])
+    if enable_abduction:
+        for col in (24, 27, 30, 33):
+            new_mean[:, col] = np.where(
+                old_std[:, col] <= 0.005, 0.0, new_mean[:, col]
+            )
+
+    # Symmetrize L/R leg pairs (FL<->FR and RL<->RR) on joint offsets (12:24) and prev_act (24:36).
+    for left_start, right_start in ((12, 15), (18, 21), (24, 27), (30, 33)):
+        pair_mean = 0.5 * (
+            new_mean[:, left_start : left_start + 3]
+            + new_mean[:, right_start : right_start + 3]
+        )
+        pair_std = np.sqrt(
+            0.5
+            * (
+                np.square(new_std[:, left_start : left_start + 3])
+                + np.square(new_std[:, right_start : right_start + 3])
+            )
+        )
+        new_mean[:, left_start : left_start + 3] = pair_mean
+        new_mean[:, right_start : right_start + 3] = pair_mean
+        new_std[:, left_start : left_start + 3] = pair_std
+        new_std[:, right_start : right_start + 3] = pair_std
+
+    if full_spectrum:
+        new_std[:, 4] = np.maximum(new_std[:, 4], 0.15)
+        new_std[:, 6] = np.maximum(new_std[:, 6], 0.25)
+        new_std[:, 7] = np.maximum(new_std[:, 7], 0.20)
+        new_std[:, 8] = np.maximum(new_std[:, 8], 0.22)
+        new_std[:, 9:12] = np.maximum(new_std[:, 9:12], 0.20)
+    if enable_abduction:
+        new_std[:, [12, 15, 18, 21]] = np.maximum(
+            new_std[:, [12, 15, 18, 21]], 0.08
+        )
+        new_std[:, [24, 27, 30, 33]] = np.maximum(
+            new_std[:, [24, 27, 30, 33]], 0.35
+        )
+
+    candidate_dead_cols = [7, 9, 10, 11] + (
+        [24, 27, 30, 33] if enable_abduction else []
+    )
+    dead_mask = np.zeros((20, 36), dtype=bool)
+    for col in candidate_dead_cols:
+        dead_mask[:, col] = old_std[:, col] <= 0.005
+    dead_flat = dead_mask.reshape(-1)
+    active_flat = ~dead_flat
+
+    params_map = dict(student_actor_params["params"])
+    hidden0 = dict(params_map["hidden_0"])
+    w0 = np.asarray(hidden0["kernel"], dtype=np.float64)
+    b0 = np.asarray(hidden0["bias"], dtype=np.float64)
+    if w0.shape[0] != ROLLING_DEPLOY_OBSERVATION_SIZE_3D:
+        raise ValueError(f"Expected hidden_0 input dim 720, got {w0.shape[0]}")
+
+    old_mean_flat = old_mean.reshape(-1)
+    old_std_flat = old_std.reshape(-1)
+    new_mean_flat = new_mean.reshape(-1)
+    new_std_flat = new_std.reshape(-1)
+
+    b0_new = b0 + ((new_mean_flat - old_mean_flat) / old_std_flat) @ w0
+    w0_new = np.zeros_like(w0)
+    w0_new[active_flat] = w0[active_flat] * (
+        new_std_flat[active_flat, None] / old_std_flat[active_flat, None]
+    )
+    hidden0["kernel"] = w0_new.astype(np.float32)
+    hidden0["bias"] = b0_new.astype(np.float32)
+    params_map["hidden_0"] = hidden0
+    reconditioned_actor = {**student_actor_params, "params": params_map}
+    return (
+        new_mean_flat.astype(np.float32),
+        new_std_flat.astype(np.float32),
+        reconditioned_actor,
+    )
+
+
 def _float(value):
     try:
         return float(value)
@@ -592,7 +813,7 @@ def main(argv=None):
 
     student_checkpoint = model_io.load_params(args.student)
     student_normalizer = student_checkpoint[0]
-    student_params = jax.tree_util.tree_map(jp.asarray, student_checkpoint[1])
+    raw_student_params = jax.tree_util.tree_map(np.asarray, student_checkpoint[1])
     frozen_mean_np = np.asarray(student_normalizer["mean"])
     frozen_std_np = np.asarray(student_normalizer["std"])
     if frozen_mean_np.shape != (ROLLING_DEPLOY_OBSERVATION_SIZE_3D,):
@@ -601,6 +822,24 @@ def main(argv=None):
         np.isfinite(frozen_std_np) & (frozen_std_np > 0.0)
     ):
         raise ValueError("Student normalizer std must be 720 positive values")
+    if args.abduction_action_scale > 0.0 or args.full_spectrum_v7_recipe:
+        frozen_mean_np, frozen_std_np, raw_student_params = (
+            recondition_student_for_12dof_full_spectrum(
+                frozen_mean_np,
+                frozen_std_np,
+                raw_student_params,
+                enable_abduction=args.abduction_action_scale > 0.0,
+                full_spectrum=bool(args.full_spectrum_v7_recipe),
+            )
+        )
+        print(
+            "[reconditioned student normalizer & hidden_0] "
+            f"abduction={args.abduction_action_scale > 0.0} "
+            f"full_spectrum={bool(args.full_spectrum_v7_recipe)} "
+            f"min_std={float(np.min(frozen_std_np)):.4f}",
+            flush=True,
+        )
+    student_params = jax.tree_util.tree_map(jp.asarray, raw_student_params)
     frozen_mean = jp.asarray(frozen_mean_np)
     frozen_std = jp.asarray(frozen_std_np)
 
@@ -671,6 +910,12 @@ def main(argv=None):
         overrides = {name: value for name, value in (
             ("forward_velocity", args.forward_tracking_weight),
             ("yaw_rate_command", args.yaw_tracking_weight),
+            ("yaw_rate_command_huber", args.yaw_rate_command_huber_weight),
+            ("yaw_rate_command_sigma_rad_s", args.yaw_rate_command_sigma),
+            ("use_smoothed_yaw_rate", args.use_smoothed_yaw_rate),
+            ("turning_forward_velocity_scale", args.turning_forward_velocity_scale),
+            ("turning_camber_per_rad_s", args.turning_camber_per_rad_s),
+            ("turning_max_camber_rad", args.turning_max_camber_rad),
             ("roll_progress", args.roll_progress_weight),
             ("forward_velocity_huber", args.forward_velocity_huber_weight),
             ("forward_velocity_sigma_m_s", args.forward_velocity_sigma),
@@ -869,9 +1114,15 @@ def main(argv=None):
                 flush=True,
             )
 
-    randomization_fn = None if args.dr_strength == 0.0 else make_student_deploy_domain_randomization_fn_3d(
-        deploy_settings,
-        torso_body_id=train_env.torso_body_id,
+    randomization_fn = (
+        None
+        if (args.dr_strength == 0.0 and args.slope_probability <= 0.0)
+        else make_student_deploy_domain_randomization_fn_3d(
+            deploy_settings,
+            torso_body_id=train_env.torso_body_id,
+            slope_angle_range_deg=tuple(float(x) for x in args.slope_angle_range_deg),
+            slope_probability=float(args.slope_probability),
+        )
     )
     args.out.mkdir(parents=True, exist_ok=True)
     controller_config = student_controller_config(train_env.mj_model)
@@ -1254,6 +1505,25 @@ def main(argv=None):
     ) as handle:
         json.dump(rtneural, handle, separators=(",", ":"))
         handle.write("\n")
+    best_fixed_meta = args.out / "best_fixed_checkpoint.json"
+    if best_fixed_meta.is_file():
+        best_info = json.loads(best_fixed_meta.read_text(encoding="utf-8"))
+        best_student_file = Path(best_info["checkpoint"]) / "student_params"
+        if best_student_file.is_file():
+            best_ckpt = model_io.load_params(best_student_file)
+            best_rtneural = convert_rtneural(
+                best_ckpt,
+                controller_config,
+                activation="elu",
+                observation_history=20,
+                normalization="batchnorm",
+            )
+            best_rtneural["joint_names"] = list(HARDWARE_CONTROLLER_JOINT_NAMES_3D)
+            with (args.out / "student_best_rtneural.json").open(
+                "w", encoding="utf-8"
+            ) as handle:
+                json.dump(best_rtneural, handle, separators=(",", ":"))
+                handle.write("\n")
     with (args.out / "metrics_history.json").open(
         "w", encoding="utf-8"
     ) as handle:

@@ -45,6 +45,9 @@ class StandToRollConfig:
     reset_alpha_max: float = 0.10
     reset_joint_noise_rad: float = 0.01
     reset_velocity_noise_rad_s: float = 0.05
+    reset_forward_velocity_min_m_s: float = 0.0
+    reset_forward_velocity_max_m_s: float = 0.0
+    reset_trot_split_rad: float = 0.0
     snapshot_reset_probability: float = 0.0
     reset_ground_clearance_m: float = 0.0005
 
@@ -61,6 +64,8 @@ class StandToRollConfig:
     capture_d_threshold: float = 1.20
     capture_omega_min_rad_s: float = 0.50
     capture_sustain_s: float = 0.08
+    physical_roll_capture_enabled: bool = False
+    bounded_v6_penalties: bool = False
     # Zero retains the legacy full-episode task for teacher/data tools.
     post_capture_turns: int = 0
     reward_insurance_bonus: float = 2.0
@@ -92,6 +97,10 @@ class StandToRollConfig:
     handoff_y_scale_m: float = 0.10
     handoff_vy_scale_m_s: float = 0.05
     handoff_axis_scale_rad: float = 0.05
+    reward_heading_drift: float = 0.0
+    heading_drift_scale_rad: float = 0.06
+    reward_yaw_rate: float = 0.0
+    yaw_rate_scale_rad_s: float = 0.25
     reward_sustain: float = 1.0
     sustain_forward_speed_min_m_s: float = 0.02
     post_capture_speed_limit_m_s: float = 0.72
@@ -167,6 +176,8 @@ def validate_stand_to_roll_config(config: StandToRollConfig) -> None:
         (config.handoff_y_scale_m, "handoff_y_scale_m"),
         (config.handoff_vy_scale_m_s, "handoff_vy_scale_m_s"),
         (config.handoff_axis_scale_rad, "handoff_axis_scale_rad"),
+        (config.heading_drift_scale_rad, "heading_drift_scale_rad"),
+        (config.yaw_rate_scale_rad_s, "yaw_rate_scale_rad_s"),
         (config.action_symmetry_scale_rad, "action_symmetry_scale_rad"),
         (config.post_capture_speed_limit_m_s, "post_capture_speed_limit_m_s"),
         (config.observation_limit, "observation_limit"),
@@ -181,6 +192,7 @@ def validate_stand_to_roll_config(config: StandToRollConfig) -> None:
         (config.reset_ground_clearance_m, "reset_ground_clearance_m"),
         (config.sustain_forward_speed_min_m_s, "sustain_forward_speed_min_m_s"),
         (config.reset_velocity_noise_rad_s, "reset_velocity_noise_rad_s"),
+        (config.reset_trot_split_rad, "reset_trot_split_rad"),
         (config.capture_omega_min_rad_s, "capture_omega_min_rad_s"),
         (config.observation_noise_angular_velocity_rad_s, "observation noise"),
         (config.observation_noise_gravity, "observation noise"),
@@ -188,6 +200,12 @@ def validate_stand_to_roll_config(config: StandToRollConfig) -> None:
     ):
         if not math.isfinite(value) or value < 0.0:
             raise ValueError(f"{name} must be finite and nonnegative")
+    if (
+        not math.isfinite(config.reset_forward_velocity_min_m_s)
+        or not math.isfinite(config.reset_forward_velocity_max_m_s)
+        or config.reset_forward_velocity_min_m_s > config.reset_forward_velocity_max_m_s
+    ):
+        raise ValueError("reset_forward_velocity bounds must satisfy finite min <= max")
     for name, value in vars(config).items():
         if name.startswith("reward_") and (not math.isfinite(value) or value < 0.0):
             raise ValueError(f"{name} must be finite and nonnegative")

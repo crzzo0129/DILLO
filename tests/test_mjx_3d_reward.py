@@ -381,6 +381,43 @@ class MJX3DRewardTest(unittest.TestCase):
 
         self.assertGreater(stable_return, failed_return)
 
+    def test_roll_v7_turning_camber_allowance_and_huber_turn_gradient(self) -> None:
+        config = Rolling3DRewardConfig(
+            yaw_rate_command=6.0,
+            yaw_rate_command_sigma_rad_s=0.10,
+            yaw_rate_command_huber=1.5,
+            use_smoothed_yaw_rate=True,
+            axis_tilt=8.0,
+            turning_camber_per_rad_s=0.55,
+            turning_max_camber_rad=0.26,
+        )
+        # During a 0.40 rad/s turn, 0.18 rad (~10.3 deg) camber lean is permitted
+        turn_in = zero_inputs()
+        turn_in["yaw_rate_command"] = np.asarray(0.40, dtype=np.float32)
+        turn_in["smoothed_yaw_rate"] = np.asarray(0.40, dtype=np.float32)
+        turn_in["rolling_axis_heading_rate"] = np.asarray(0.0, dtype=np.float32)
+        turn_in["axis_tilt_squared"] = np.asarray(0.18**2, dtype=np.float32)
+        turn_terms = reward_terms_3d(np, config, turn_in)
+        self.assertAlmostEqual(float(turn_terms["axis_tilt"]), 0.0, places=6)
+        self.assertAlmostEqual(float(turn_terms["yaw_rate_command"]), 6.0, places=6)
+        self.assertAlmostEqual(float(turn_terms["yaw_rate_command_cost"]), 0.0, places=6)
+
+        # Far from target yaw rate (0.0 vs 0.40 rad/s), Huber cost gives strong pulling gradient
+        far_in = dict(turn_in)
+        far_in["smoothed_yaw_rate"] = np.asarray(0.0, dtype=np.float32)
+        mid_in = dict(turn_in)
+        mid_in["smoothed_yaw_rate"] = np.asarray(0.20, dtype=np.float32)
+        self.assertGreater(
+            float(reward_terms_3d(np, config, mid_in)["yaw_rate_command_cost"]),
+            float(reward_terms_3d(np, config, far_in)["yaw_rate_command_cost"]),
+        )
+
+        # On straight commands (yaw_cmd = 0), zero camber is exempted; full axis_tilt applies
+        straight_in = zero_inputs()
+        straight_in["axis_tilt_squared"] = np.asarray(0.18**2, dtype=np.float32)
+        straight_terms = reward_terms_3d(np, config, straight_in)
+        self.assertAlmostEqual(float(straight_terms["axis_tilt"]), -8.0 * 0.18**2, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

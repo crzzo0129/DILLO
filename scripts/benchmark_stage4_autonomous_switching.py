@@ -8,10 +8,15 @@ from concurrent.futures import ProcessPoolExecutor
 import json
 import math
 import os
+import sys
 from pathlib import Path
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import mujoco
 import numpy as np
@@ -172,7 +177,19 @@ def run_stage4_trial(task_args: dict) -> dict:
         if task_args.get("estimator_json")
         else ProprioceptiveTerrainDetector()
     )
-    fsm = ModeSwitchStateMachine(initial_state="ROLL" if start_in_roll else "WALK", dwell_s=2.5, brake_timeout_s=1.0)
+    s2r_mode = str(task_args.get("s2r_mode", "ppo"))
+    settle_before_roll = bool(task_args.get("settle_before_roll", s2r_mode == "ppo"))
+    roll_cruise_vx = float(task_args.get("roll_cruise_vx", 0.85))
+    roll_downhill_vx = float(task_args.get("roll_downhill_vx", 0.45))
+    roll_max_yaw_cmd = float(task_args.get("roll_max_yaw_cmd", 0.35))
+    fsm = ModeSwitchStateMachine(
+        initial_state="ROLL" if start_in_roll else "WALK",
+        dwell_s=2.5,
+        brake_vx_m_s=0.55,
+        safe_stand_speed_m_s=0.68,
+        brake_timeout_s=0.60,
+        settle_before_roll=settle_before_roll,
+    )
 
     repeat = max(1, round(CONTROL_DT_S / float(model.opt.timestep)))
     phys_dt = float(model.opt.timestep)
@@ -188,6 +205,7 @@ def run_stage4_trial(task_args: dict) -> dict:
 
     # State variables for transitions
     s2r_ticks = 0
+    s2r_last_raw = np.zeros(12, dtype=np.float32)
     rolled = 0.0
     R0 = data.xmat[torso].reshape(3, 3)
     prev_pitch = math.atan2(float(R0[2, 0]), float(R0[2, 2]))
@@ -198,12 +216,12 @@ def run_stage4_trial(task_args: dict) -> dict:
     s2r_crouch_phase = False
     s2r_crouch_ticks = 0
     s2r_start_q = compact_q.copy()
-    s2r_mode = str(task_args.get("s2r_mode", "cem_crouch"))
     cem_ctrl = None
     planar_ai = None
     abd_ai = None
-    if strategy == "auto_switch" or s2r_mode == "cem_crouch":
-        cem_ctrl = load_cem_reference(Path(task_args["cem_controller"]))
+    cem_path = Path(task_args["cem_controller"]) if task_args.get("cem_controller") else None
+    if (s2r_mode == "cem_crouch" or strategy == "auto_switch") and cem_path is not None and cem_path.is_file():
+        cem_ctrl = load_cem_reference(cem_path)
         cem_bridge.activate_planar_geometry(cem_bridge.PUPPER_ORIGINAL_SHELL_60_PARAMETERS)
         planar_ai = np.asarray([model.actuator(n + "_servo").id for n in cem_bridge.JOINT_NAMES_3D], dtype=int)
         abd_ai = ai[[0, 3, 6, 9]]
@@ -211,6 +229,8 @@ def run_stage4_trial(task_args: dict) -> dict:
     cem_rolling_ph = 0.0
     cem_ticks = 0
     handoff = None
+    post_s2r_ticks = 9999
+    current_roll_vx = float(roll_cruise_vx)
     s2r_window_ticks = 0
     startup_history = None
     r2s_armed = False
@@ -241,12 +261,44 @@ def run_stage4_trial(task_args: dict) -> dict:
             goal_time_s = float(data.time)
             break
 
-        # Update detector only in steady WALK or ROLL/BRAKE
+        # Update detector only in steady WALK / SETTLE_FOR_ROLL or ROLL/BRAKE
         if strategy == "auto_switch":
-            if mode == "WALK":
-                det = estimator.update(history, policies["walk"].scale, mode="walk", cmd_vx=0.45)
-                fsm_out = fsm.step(det, cmd_vx=0.45, dt_s=CONTROL_DT_S)
-                if fsm_out["transition_event"] == "WALK->STAND_TO_ROLL":
+            if mode in ("WALK", "SETTLE_FOR_ROLL"):
+                heading_det = math.atan2(float(R[1, 0]), float(R[0, 0]))
+                desired_hdg_det = float(np.clip(-0.25 * y, -0.45, 0.45))
+                yaw_cmd_det = float(np.clip(-0.50 * wrap(heading_det - desired_hdg_det), -0.30, 0.30))
+                det_cmd = np.zeros(3, dtype=np.float32) if mode == "SETTLE_FOR_ROLL" else np.array([0.45, 0.0, yaw_cmd_det], dtype=np.float32)
+                history[0, 0:3] = gyro
+                history[0, 3:6] = R.T @ np.array([0.0, 0.0, -1.0], dtype=np.float32)
+                history[0, 6:9] = det_cmd
+                history[0, 9:12] = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+                history[0, 12:24] = data.qpos[qi] - policies["walk"].center
+                history[0, 24:36] = effective_action(policies["walk"], last_target)
+                det = estimator.update(
+                    history,
+                    policies["walk"].scale,
+                    mode="walk",
+                    cmd_vx=0.45 if mode == "WALK" else 0.0,
+                )
+                q_curr = np.asarray(data.qpos[qi], dtype=np.float32)
+                lr_asym = float(np.max(np.abs(q_curr[[0, 1, 2, 6, 7, 8]] - q_curr[[3, 4, 5, 9, 10, 11]])))
+                vx_body = float(R[0, 0] * data.qvel[0] + R[1, 0] * data.qvel[1])
+                wz_world = float(R[2, 0] * gyro[0] + R[2, 1] * gyro[1] + R[2, 2] * gyro[2])
+                fsm_out = fsm.step(
+                    det,
+                    cmd_vx=0.45,
+                    dt_s=CONTROL_DT_S,
+                    est_speed_m_s=vx_body,
+                    est_wz_rad_s=wz_world,
+                    lr_joint_asym_rad=lr_asym,
+                )
+                if fsm_out["transition_event"] == "WALK->SETTLE_FOR_ROLL":
+                    mode = "SETTLE_FOR_ROLL"
+                    switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "WALK->SETTLE_FOR_ROLL"})
+                elif fsm_out["transition_event"] == "SETTLE_FOR_ROLL->WALK":
+                    mode = "WALK"
+                    switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "SETTLE_FOR_ROLL->WALK"})
+                elif fsm_out["transition_event"] in ("WALK->STAND_TO_ROLL", "SETTLE_FOR_ROLL->STAND_TO_ROLL"):
                     mode = "STAND_TO_ROLL"
                     s2r_ticks = 0
                     rolled = 0.0
@@ -260,9 +312,9 @@ def run_stage4_trial(task_args: dict) -> dict:
                         cem_rolling_ph = 0.0
                         cem_ticks = 0
                         history = cold_history()
-                        history[:, 6:9] = np.array([0.55, 0.0, 0.0], dtype=np.float32)
+                        history[:, 6:9] = np.array([roll_cruise_vx, 0.0, 0.0], dtype=np.float32)
                         apply_pd(policies["roll"])
-                        switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "WALK->STAND_TO_ROLL"})
+                        switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": fsm_out["transition_event"]})
                     else:
                         apply_pd(policies["s2r"])
                         if crouch_ramp_s > 0.0:
@@ -273,10 +325,29 @@ def run_stage4_trial(task_args: dict) -> dict:
                         else:
                             s2r_crouch_phase = False
                             history = cold_history()
-                            history[:, 24:36] = effective_action(policies["s2r"], last_target)
-                            switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "WALK->STAND_TO_ROLL"})
+                            s2r_last_raw = np.zeros(12, dtype=np.float32)
+                            switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": fsm_out["transition_event"]})
             elif mode in ("ROLL", "BRAKE_FOR_STAND"):
-                cmd_vx_det = 0.55 if mode == "ROLL" else 0.38
+                post_s2r_ticks += 1
+                ramp_u = min(1.0, post_s2r_ticks / 45.0)
+                ramped_cruise_vx = 0.55 + ramp_u * (roll_cruise_vx - 0.55)
+                is_downhill = bool(det.get("downhill_confirmed")) or (
+                    det.get("slope_class") == "downhill"
+                ) or (float(det.get("pred_signed_slope_deg", 0.0)) <= -2.5)
+                desired_roll_vx = roll_downhill_vx if is_downhill else ramped_cruise_vx
+                current_roll_vx = float(np.clip(desired_roll_vx, current_roll_vx - 0.025, current_roll_vx + 0.012))
+                active_roll_vx = current_roll_vx
+                cmd_vx_det = active_roll_vx if mode == "ROLL" else 0.55
+                axis_det = R[:, 1]
+                axis_err_det = math.atan2(-float(axis_det[0]), float(axis_det[1]))
+                desired_roll_hdg_det = float(np.clip(-0.20 * y, -0.35, 0.35))
+                req_yaw_det = float(np.clip(-1.0 * wrap(axis_err_det - desired_roll_hdg_det), -roll_max_yaw_cmd, roll_max_yaw_cmd))
+                history[0, 0:3] = gyro
+                history[0, 3:6] = R.T @ np.array([0.0, 0.0, -1.0], dtype=np.float32)
+                history[0, 6:9] = np.array([cmd_vx_det, 0.0, req_yaw_det], dtype=np.float32)
+                history[0, 9:12] = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+                history[0, 12:24] = data.qpos[qi] - policies["roll"].center
+                history[0, 24:36] = effective_action(policies["roll"], last_target)
                 det = estimator.update(history, policies["roll"].scale, mode="roll", cmd_vx=cmd_vx_det)
                 vx_est = float(abs(gyro[1]) * 0.1275)
                 fsm_out = fsm.step(det, cmd_vx=cmd_vx_det, dt_s=CONTROL_DT_S, est_speed_m_s=vx_est)
@@ -298,13 +369,16 @@ def run_stage4_trial(task_args: dict) -> dict:
                     switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "BRAKE->ROLL_TO_STAND_ARMED"})
 
         # Execute active controller
-        if mode == "WALK":
+        if mode in ("WALK", "SETTLE_FOR_ROLL"):
             pol = policies["walk"]
-            # Gentle centerline + heading correction toward world +x (y=0)
             heading = math.atan2(float(R[1, 0]), float(R[0, 0]))
             desired_hdg = float(np.clip(-0.25 * y, -0.45, 0.45))
             yaw_cmd = float(np.clip(-0.50 * wrap(heading - desired_hdg), -0.30, 0.30))
-            applied_cmd = np.array([0.45, 0.0, yaw_cmd], dtype=np.float32)
+            if mode == "SETTLE_FOR_ROLL":
+                # Closed-loop symmetric 4-foot stand settle before Stand->Roll V6
+                applied_cmd = np.zeros(3, dtype=np.float32)
+            else:
+                applied_cmd = np.array([0.45, 0.0, yaw_cmd], dtype=np.float32)
             raw = _step_policy(pol, history, applied_cmd, R, gyro, data.qpos[qi], last_target)
             target = pol.target(raw)
         elif mode == "STAND_TO_ROLL":
@@ -356,38 +430,60 @@ def run_stage4_trial(task_args: dict) -> dict:
                         prev_pitch = pitch
                         s2r_window_ticks = 0
                         history = cold_history()
-                        history[:, 24:36] = effective_action(pol, target)
+                        s2r_last_raw = np.zeros(12, dtype=np.float32)
                         switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "CROUCH->STAND_TO_ROLL"})
                 else:
                     rolled += wrap(pitch - prev_pitch)
                     prev_pitch = pitch
                     s2r_ticks += 1
-                    raw = _step_policy(pol, history, np.zeros(3, dtype=np.float32), R, gyro, data.qpos[qi], last_target)
+                    history[0, 0:3] = gyro
+                    history[0, 3:6] = R.T @ np.array([0.0, 0.0, -1.0], dtype=np.float32)
+                    history[0, 6:9] = 0.0
+                    history[0, 9:12] = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+                    history[0, 12:24] = data.qpos[qi] - pol.center
+                    history[0, 24:36] = s2r_last_raw
+                    raw = np.clip(pol(history.reshape(-1)), -1.0, 1.0).astype(np.float32)
+                    s2r_last_raw = raw
                     target = pol.target(raw)
                     if s2r_ticks >= 35 and abs(rolled) >= 0.9 * math.pi and float(gyro[1]) >= 3.5 and abs(float(R[2, 1])) <= math.sin(math.radians(18.0)):
-                        cand_cmd = np.array([0.55, 0.0, 0.0], dtype=np.float32)
-                        cand = remap(history, pol, policies["roll"], last_target, cand_cmd)
-                        if cand is not None:
-                            cand[0, 0:3] = gyro
-                            cand[0, 3:6] = R.T @ np.array([0.0, 0.0, -1.0], dtype=np.float32)
-                            cand[0, 12:24] = data.qpos[qi] - policies["roll"].center
-                            startup_history = None
-                            history = cand
-                            mode = "ROLL"
-                            handoff = None
-                            fsm.complete_stand_to_roll()
-                            estimator.reset()
-                            apply_pd(policies["roll"])
-                            switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "STAND_TO_ROLL->ROLL"})
+                        cand_cmd = np.array([roll_cruise_vx, 0.0, 0.0], dtype=np.float32)
+                        cand = history.copy()
+                        cand[0, 24:36] = raw
+                        cand[:, 6:9] = cand_cmd
+                        cand[:, 9:12] = [0, 0, 1]
+                        cand[:, 12:24] += pol.center - policies["roll"].center
+                        targs = np.clip(pol.center + cand[:, 24:36] * pol.scale, pol.low, pol.high)
+                        targs[0] = target
+                        acts = np.zeros((20, 12), dtype=np.float32)
+                        mv = policies["roll"].scale != 0
+                        acts[:, mv] = (targs[:, mv] - policies["roll"].center[mv]) / policies["roll"].scale[mv]
+                        cand[:, 24:36] = np.clip(acts, -1.0, 1.0)
+                        cand[0, 0:3] = gyro
+                        cand[0, 3:6] = R.T @ np.array([0.0, 0.0, -1.0], dtype=np.float32)
+                        cand[0, 12:24] = data.qpos[qi] - policies["roll"].center
+                        startup_history = None
+                        history = cand
+                        pol = policies["roll"]
+                        mode = "ROLL"
+                        post_s2r_ticks = 0
+                        current_roll_vx = 0.55
+                        handoff = None
+                        fsm.complete_stand_to_roll()
+                        estimator.reset()
+                        apply_pd(policies["roll"])
+                        switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "STAND_TO_ROLL->ROLL"})
         elif mode in ("ROLL", "BRAKE_FOR_STAND"):
             pol = policies["roll"]
+            if strategy != "auto_switch":
+                current_roll_vx = float(roll_cruise_vx)
             if mode == "ROLL":
-                req_vx = 0.40 if det.get("pred_signed_slope_deg", 0.0) <= -2.5 else 0.55
+                req_vx = current_roll_vx
             else:
-                req_vx = 0.38
+                req_vx = 0.55
             axis = R[:, 1]
             axis_err = math.atan2(-float(axis[0]), float(axis[1]))
-            req_yaw = float(np.clip(-0.60 * axis_err, -0.07, 0.07))
+            desired_roll_hdg = float(np.clip(-0.20 * y, -0.35, 0.35))
+            req_yaw = float(np.clip(-1.0 * wrap(axis_err - desired_roll_hdg), -roll_max_yaw_cmd, roll_max_yaw_cmd))
             if handoff is not None:
                 handoff.tick(RollingHandoff.healthy(float(R[2, 1]), float(gyro[1])), req_vx, req_yaw)
                 applied_cmd = np.array([handoff.vx, 0.0, handoff.yaw], dtype=np.float32)
@@ -400,15 +496,18 @@ def run_stage4_trial(task_args: dict) -> dict:
                 target = (1.0 - handoff.alpha) * policies["s2r"].target(s_raw) + handoff.alpha * target
                 startup_history = np.roll(startup_history, 1, axis=0)
                 startup_history[0, 24:36] = effective_action(policies["s2r"], target)
-            target = np.clip(target, last_target - 0.12, last_target + 0.12)
+                target = np.clip(target, last_target - 0.12, last_target + 0.12)
+            elif "target_rate_limits_rad_s" in pol.doc:
+                cap = np.asarray(pol.doc["target_rate_limits_rad_s"], dtype=np.float32) * float(pol.doc["target_rate_limit_timestep_s"])
+                target = np.clip(target, last_target - cap, last_target + cap)
             handoff = None if handoff is not None and handoff.alpha >= 1.0 and handoff.stage == "rolling" else handoff
         elif mode == "ROLL_TO_STAND":
             if r2s_armed and not r2s_active:
                 r2s_wait_s += CONTROL_DT_S
                 r2s_stall_s = r2s_stall_s + CONTROL_DT_S if abs(float(gyro[1])) < 1.2 else 0.0
-                in_pitch_window = abs(wrap(pitch - math.pi / 2.0)) <= math.radians(8.0) and float(gyro[1]) >= 2.8
-                near_upright = abs(pitch) <= math.radians(45.0) and abs(float(gyro[1])) <= 3.0
-                if (not r2s_use_cem) and (r2s_stall_s >= 0.25 or r2s_wait_s >= 0.70) and not (in_pitch_window or near_upright):
+                in_pitch_window = abs(wrap(pitch - math.pi / 2.0)) <= math.radians(12.0) and float(gyro[1]) >= 2.3
+                near_upright = math.radians(-58.0) <= pitch <= math.radians(42.0) and abs(float(gyro[1])) <= 3.6
+                if (not r2s_use_cem) and cem_ctrl is not None and (r2s_stall_s >= 0.25 or r2s_wait_s >= 0.70) and not (in_pitch_window or near_upright):
                     r2s_use_cem = True
                     r2s_curl_ticks = 0
                     r2s_curl_start_q = np.asarray(data.qpos[qi], dtype=np.float32)
@@ -432,9 +531,15 @@ def run_stage4_trial(task_args: dict) -> dict:
                 if not r2s_use_cem:
                     axis = R[:, 1]
                     axis_err = math.atan2(-float(axis[0]), float(axis[1]))
-                    req_yaw = float(np.clip(-0.60 * axis_err, -0.07, 0.07))
-                    raw = _step_policy(pol, history, np.array([0.55, 0.0, req_yaw], dtype=np.float32), R, gyro, data.qpos[qi], last_target)
-                    target = np.clip(pol.target(raw), last_target - 0.12, last_target + 0.12)
+                    req_yaw = float(np.clip(-0.60 * axis_err, -0.10, 0.10))
+                    # Advance shell over top-dead-center when stalled upside-down on uphill/rough
+                    # Conserve rebound potential energy when rocking back in a valley (gyro_y < -0.3), then drive full 1.30 m/s forward over apex
+                    adv_vx = 0.0 if float(gyro[1]) < -0.3 else (1.30 if float(gyro[1]) < 3.4 else 0.58)
+                    raw = _step_policy(pol, history, np.array([adv_vx, 0.0, req_yaw], dtype=np.float32), R, gyro, data.qpos[qi], last_target)
+                    target = pol.target(raw)
+                    if "target_rate_limits_rad_s" in pol.doc:
+                        cap = np.asarray(pol.doc["target_rate_limits_rad_s"], dtype=np.float32) * float(pol.doc["target_rate_limit_timestep_s"])
+                        target = np.clip(target, last_target - cap, last_target + cap)
                 else:
                     r2s_curl_ticks += 1
                     if r2s_curl_ticks <= 12:
@@ -466,10 +571,10 @@ def run_stage4_trial(task_args: dict) -> dict:
                     estimator.reset()
                     apply_pd(policies["walk"])
                     switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "ROLL_TO_STAND->WALK"})
-                elif r2s_active_s >= 1.2 and tilt > math.radians(95.0) and r2s_retries < 2:
+                elif r2s_active_s >= 1.4 and tilt > math.radians(95.0) and r2s_retries < 2:
                     r2s_retries += 1
                     r2s_active = False
-                    r2s_use_cem = True
+                    r2s_use_cem = cem_ctrl is not None
                     r2s_curl_ticks = 0
                     r2s_curl_start_q = np.asarray(data.qpos[qi], dtype=np.float32)
                     r2s_wait_s = 0.0
@@ -478,6 +583,8 @@ def run_stage4_trial(task_args: dict) -> dict:
                     r2s_stable_s = 0.0
                     cem_phase = 0.0
                     cem_rolling_ph = 0.0
+                    history = cold_history()
+                    history[0, 24:36] = effective_action(policies["roll"], last_target)
                     apply_pd(policies["roll"])
                     switches.append({"time_s": round(float(data.time), 2), "x": round(x, 2), "event": "ROLL_TO_STAND->SELF_RIGHT_RETRY"})
                 elif r2s_active_s >= 3.5:
@@ -517,15 +624,15 @@ def run_stage4_trial(task_args: dict) -> dict:
             failed = True
             fail_reason = "lateral"
             break
-        if mode == "WALK":
+        if mode in ("WALK", "SETTLE_FOR_ROLL"):
             tilt = math.acos(float(np.clip(R[2, 2], -1.0, 1.0)))
             if z_agl < 0.08 or z_agl > 0.55 or tilt > 1.1:
                 failed = True
                 fail_reason = "walk_fall"
                 break
         elif mode in ("ROLL", "BRAKE_FOR_STAND"):
-            axis_tilt = math.acos(float(np.clip(abs(R[1, 1]), 0.0, 1.0)))
-            if z_agl < 0.05 or z_agl > 0.55 or axis_tilt > 0.90:
+            axis_tilt = math.asin(float(np.clip(abs(R[2, 1]), 0.0, 1.0)))
+            if z_agl < 0.05 or z_agl > 0.55 or axis_tilt > 0.70:
                 failed = True
                 fail_reason = "roll_tip"
                 break
@@ -577,7 +684,15 @@ def main(argv=None):
     parser.add_argument("--handoff-bank", type=Path, required=True)
     parser.add_argument("--estimator-json", type=Path, default=None)
     parser.add_argument("--xml", type=Path, default=DEFAULT_ROLL_XML)
-    parser.add_argument("--s2r-mode", choices=("cem_crouch", "ppo"), default="cem_crouch")
+    parser.add_argument("--s2r-mode", choices=("cem_crouch", "ppo"), default="ppo")
+    parser.add_argument("--settle-before-roll", action=argparse.BooleanOptionalAction, default=None,
+                        help="closed-loop symmetric Walk [0,0,0] stance settle before Stand->Roll (default True for ppo)")
+    parser.add_argument("--roll-cruise-vx", type=float, default=0.85,
+                        help="high-speed rolling cruise command on smooth flat ground (m/s)")
+    parser.add_argument("--roll-downhill-vx", type=float, default=0.45,
+                        help="controlled regenerative-braking rolling command when downhill is classified (m/s)")
+    parser.add_argument("--roll-max-yaw-cmd", type=float, default=0.35,
+                        help="maximum rolling steering rate command in rad/s")
     parser.add_argument("--cem-controller", type=Path, default=Path("results/rollingquad_abd10_high_speed_zero_contact_refine_smoke/01_zero_contact_speed_refine/best_phase_controller.json"))
     parser.add_argument("--tracks", nargs="+", choices=ALL_STAGE4_TRACKS, default=("roll_first", "walk_first"))
     parser.add_argument("--seeds", type=int, default=4)
@@ -587,6 +702,7 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
+    settle_flag = (args.s2r_mode == "ppo") if args.settle_before_roll is None else bool(args.settle_before_roll)
 
     tasks = []
     for track in args.tracks:
@@ -600,6 +716,10 @@ def main(argv=None):
                     "crouch_ramp_s": args.crouch_ramp_s,
                     "crouch_settle_s": args.crouch_settle_s,
                     "s2r_mode": args.s2r_mode,
+                    "settle_before_roll": settle_flag,
+                    "roll_cruise_vx": args.roll_cruise_vx,
+                    "roll_downhill_vx": args.roll_downhill_vx,
+                    "roll_max_yaw_cmd": args.roll_max_yaw_cmd,
                     "cem_controller": str(args.cem_controller.resolve()),
                     "walk_policy": str(args.walk_policy.resolve()),
                     "s2r_policy": str(args.s2r_policy.resolve()),
@@ -629,6 +749,7 @@ def main(argv=None):
                 "goal_rate": float(np.mean([r["goal_reached"] for r in grp])),
                 "survival_rate": float(np.mean([r["survived"] for r in grp])),
                 "mean_distance_m": float(np.mean([r["distance_m"] for r in grp])),
+                "mean_elapsed_s": float(np.mean([r["elapsed_s"] for r in grp])),
                 "mean_vx_m_s": float(np.mean([r["mean_vx_m_s"] for r in grp])),
                 "mean_torque_sq_per_m": float(np.mean([r["torque_sq_per_m"] for r in grp])),
                 "mean_switches": float(np.mean([r["num_switches"] for r in grp])),

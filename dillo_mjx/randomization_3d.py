@@ -443,12 +443,29 @@ def make_student_deploy_domain_randomization_fn_3d(
     settings: RollingStudentDeployDomainRandomization,
     *,
     torso_body_id: int,
+    slope_angle_range_deg: tuple[float, float] = (0.0, 0.0),
+    slope_probability: float = 0.0,
+    slope_azimuth_max_rad: float = 0.25,
 ):
     """Build the deploy DR callback used by Brax's vectorization wrapper."""
 
     validate_student_deploy_domain_randomization_3d(settings)
     if torso_body_id <= 0:
         raise ValueError("torso_body_id must identify a non-world body")
+    if (
+        len(slope_angle_range_deg) != 2
+        or not all(math.isfinite(x) for x in slope_angle_range_deg)
+        or slope_angle_range_deg[0] > slope_angle_range_deg[1]
+        or max(abs(slope_angle_range_deg[0]), abs(slope_angle_range_deg[1])) > 25.0
+    ):
+        raise ValueError("slope_angle_range_deg must be finite [min, max] within +-25 deg")
+    if not math.isfinite(slope_probability) or not 0.0 <= slope_probability <= 1.0:
+        raise ValueError("slope_probability must be in [0, 1]")
+    if not math.isfinite(slope_azimuth_max_rad) or slope_azimuth_max_rad < 0.0:
+        raise ValueError("slope_azimuth_max_rad must be finite and nonnegative")
+    use_slope_dr = slope_probability > 0.0 and (
+        slope_angle_range_deg[0] != 0.0 or slope_angle_range_deg[1] != 0.0
+    )
 
     import jax
     import jax.numpy as jp
@@ -465,7 +482,10 @@ def make_student_deploy_domain_randomization_fn_3d(
                 kp_key,
                 kd_key,
                 torque_key,
-            ) = jax.random.split(key, 8)
+                slope_prob_key,
+                slope_mag_key,
+                slope_az_key,
+            ) = jax.random.split(key, 11)
 
             sliding_friction = jax.random.uniform(
                 friction_key,
@@ -555,6 +575,32 @@ def make_student_deploy_domain_randomization_fn_3d(
             actuator_forcerange = (
                 model.actuator_forcerange * torque_scale[:, None]
             )
+            has_slope = jax.random.uniform(slope_prob_key) < slope_probability
+            slope_deg = jp.where(
+                has_slope,
+                jax.random.uniform(
+                    slope_mag_key,
+                    (),
+                    minval=slope_angle_range_deg[0],
+                    maxval=slope_angle_range_deg[1],
+                ),
+                0.0,
+            )
+            azimuth = jax.random.uniform(
+                slope_az_key,
+                (),
+                minval=-slope_azimuth_max_rad,
+                maxval=slope_azimuth_max_rad,
+            )
+            theta = slope_deg * (jp.pi / 180.0)
+            g_mag = jp.linalg.norm(model.opt.gravity)
+            gravity = g_mag * jp.stack(
+                (
+                    -jp.sin(theta) * jp.cos(azimuth),
+                    -jp.sin(theta) * jp.sin(azimuth),
+                    -jp.cos(theta),
+                )
+            )
             if hasattr(model, "jnt_actfrcrange") and hasattr(model, "actuator_trnid"):
                 actuated_joint_ids = model.actuator_trnid[:, 0]
                 joint_torque_scale = jp.ones(
@@ -571,6 +617,7 @@ def make_student_deploy_domain_randomization_fn_3d(
                     actuator_gainprm,
                     actuator_biasprm,
                     actuator_forcerange,
+                    gravity,
                     jnt_actfrcrange,
                 )
             return (
@@ -581,9 +628,12 @@ def make_student_deploy_domain_randomization_fn_3d(
                 actuator_gainprm,
                 actuator_biasprm,
                 actuator_forcerange,
+                gravity,
             )
 
         values = randomize_one(rng)
+        gravity_batch = values[7]
+        base_values = values[:7] + values[8:]
         names = (
             "geom_friction",
             "body_mass",
@@ -595,11 +645,19 @@ def make_student_deploy_domain_randomization_fn_3d(
         )
         if hasattr(model, "jnt_actfrcrange") and hasattr(model, "actuator_trnid"):
             names = names + ("jnt_actfrcrange",)
-        replacements = dict(zip(names, values))
+        replacements = dict(zip(names, base_values))
         in_axes = jax.tree_util.tree_map(lambda _: None, model).tree_replace(
             {name: 0 for name in names}
         )
-        return model.tree_replace(replacements), in_axes
+        randomized = model.tree_replace(replacements)
+        if use_slope_dr:
+            randomized = randomized.replace(
+                opt=randomized.opt.replace(gravity=gravity_batch)
+            )
+            in_axes = in_axes.replace(
+                opt=in_axes.opt.replace(gravity=0)
+            )
+        return randomized, in_axes
 
     return domain_randomize
 

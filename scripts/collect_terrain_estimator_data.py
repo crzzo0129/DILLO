@@ -8,10 +8,15 @@ from concurrent.futures import ProcessPoolExecutor
 import json
 import math
 import os
+import sys
 from pathlib import Path
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import mujoco
 import numpy as np
@@ -30,6 +35,7 @@ from scripts.benchmark_terrain_boundary import (
     resolve_mesh_paths,
     robot_lowest_z,
 )
+from scripts.rolling_handoff import effective_action
 from scripts.simulate_rolling_policy_sequence import Policy, cold_history, torso_gyro
 
 
@@ -51,8 +57,9 @@ def local_terrain_stats(
     max_z: float,
     config: RoughTerrainConfig,
     window_m: float = 0.35,
+    heading_rad: float = 0.0,
 ) -> tuple[float, float]:
-    """Return plane-detrended (rough_ptv_mm, signed_slope_deg) in +-window_m around (x, y)."""
+    """Return plane-detrended (rough_ptv_mm, signed_slope_deg along heading_rad) in +-window_m around (x, y)."""
     grid = samples.reshape(config.grid_size, config.grid_size) * float(max_z)
     step_m = 2.0 * config.half_size_m / (config.grid_size - 1)
     cx = (x + config.half_size_m) / step_m
@@ -70,10 +77,11 @@ def local_terrain_stats(
     dx_grid, dy_grid = np.meshgrid(xs_local, ys_local, indexing="xy")
     A = np.column_stack([dx_grid.ravel(), dy_grid.ravel(), np.ones(patch.size, dtype=np.float64)])
     coeffs, _, _, _ = np.linalg.lstsq(A, patch.ravel().astype(np.float64), rcond=None)
-    a = float(coeffs[0])
+    dz_dx, dz_dy = float(coeffs[0]), float(coeffs[1])
+    directional_grad = dz_dx * math.cos(float(heading_rad)) + dz_dy * math.sin(float(heading_rad))
     residual = patch.ravel().astype(np.float64) - A @ coeffs
     rough_ptv_mm = float((np.max(residual) - np.min(residual)) * 1000.0)
-    signed_slope_deg = float(math.degrees(math.atan(a)))
+    signed_slope_deg = float(math.degrees(math.atan(directional_grad)))
     return rough_ptv_mm, signed_slope_deg
 
 
@@ -91,7 +99,7 @@ def collect_one_episode(task_args: dict) -> dict:
     policy = Policy(Path(task_args["policy_path"]))
     xml_path = Path(task_args["xml_path"])
     base_xml = resolve_mesh_paths(xml_path.read_text(encoding="utf-8"), xml_path.parent)
-    if mode == "walk":
+    if mode == "walk" and "convex" not in xml_path.name:
         base_xml = limit_collision_hulls(base_xml, 256)
 
     cfg = RoughTerrainConfig(max_height_m=0.05, seed=seed)
@@ -104,6 +112,24 @@ def collect_one_episode(task_args: dict) -> dict:
             config=cfg,
             smooth_passes=smooth_passes,
         )
+    elif kind == "downhill_to_flat":
+        axis = np.linspace(-cfg.half_size_m, cfg.half_size_m, cfg.grid_size, dtype=np.float32)
+        xx, yy = np.meshgrid(axis, axis, indexing="xy")
+        edge = np.clip((cfg.half_size_m - np.maximum(np.abs(xx), np.abs(yy))) / cfg.edge_margin_m, 0.0, 1.0)
+        edge = edge * edge * (3.0 - 2.0 * edge)
+        # Elevated plateau x <= 0.3 -> -|level| deg downhill [0.3, 3.1] -> flat ground x >= 3.1
+        tan_t = math.tan(math.radians(abs(float(level))))
+        x0, x1, r = 0.30, 3.10, 0.40
+        s_up = np.clip((xx - x0) / r, 0.0, 1.0)
+        h_up = r * (s_up**3 - 0.5 * s_up**4)
+        h_mid = np.clip(xx - (x0 + r), 0.0, max(0.0, (x1 - r) - (x0 + r)))
+        s_dn = np.clip((xx - (x1 - r)) / r, 0.0, 1.0)
+        h_dn = r * (s_dn - s_dn**3 + 0.5 * s_dn**4)
+        drop = tan_t * (h_up + h_mid + h_dn)
+        peak = float(np.max(drop))
+        z_m = np.maximum(peak - drop, 0.0) * edge
+        max_z = max(float(np.max(z_m)), 0.05)
+        samples = np.clip(z_m / max_z, 0.0, 1.0).astype(np.float32).reshape(-1)
     else:
         samples, max_z = build_strip_heightfield(scenario=kind, seed=seed, config=cfg)
 
@@ -112,7 +138,7 @@ def collect_one_episode(task_args: dict) -> dict:
         inject_heightfield(base_xml, cfg_for_xml)
     )
     model.hfield_data[:] = samples
-    geom_name = "rollingquad_2" if mode == "walk" else "rollingquad_2_abd10_convex"
+    geom_name = "rollingquad_2_abd10_convex" if "convex" in xml_path.name else ("rollingquad_2" if mode == "walk" else "rollingquad_2_abd10_convex")
     apply_physics_options_3d(model, physics_profile_3d(PHYSICS_PROFILE, Rolling3DConfig(geometry=geom_name)))
     model.dof_damping[:6] = 0.0
     disable_rollingquad_self_collision_3d(model)
@@ -136,6 +162,7 @@ def collect_one_episode(task_args: dict) -> dict:
         data.qpos[2] += (spawn_h + 0.0005) - robot_lowest_z(model, data)
         mujoco.mj_forward(model, data)
         history = cold_history()
+        last_target = policy.center.copy()
         last_action = np.zeros(12, dtype=np.float32)
         warmup_ticks = 30
     else:
@@ -146,6 +173,7 @@ def collect_one_episode(task_args: dict) -> dict:
             data.ctrl[:] = bank["ctrl"][row_idx]
             history = np.asarray(bank["history"][row_idx], dtype=np.float32).reshape(20, 36).copy()
             last_action = np.asarray(bank["previous_action"][row_idx], dtype=np.float32).copy()
+            last_target = policy.target(last_action)
         data.qpos[0] = 0.0
         data.qpos[1] = 0.0
         mujoco.mj_forward(model, data)
@@ -165,6 +193,8 @@ def collect_one_episode(task_args: dict) -> dict:
 
     features_list = []
     labels_list = []
+    rough_labels_list = []
+    slope_labels_list = []
     rough_mm_list = []
     slope_deg_list = []
     mode_list = []
@@ -172,10 +202,33 @@ def collect_one_episode(task_args: dict) -> dict:
     for tick in range(steps):
         R = data.xmat[torso].reshape(3, 3)
         gyro = torso_gyro(model, data, torso)
+        step_cmd = cmd.copy()
+        if mode == "roll" and kind == "downhill_to_flat":
+            # Slew command smoothly from 0.45 m/s (downhill braking) to cmd[0] upon reaching flat toe (x >= 3.0 m)
+            x_curr = float(data.qpos[0])
+            if x_curr < 3.0:
+                step_cmd[0] = 0.45
+            else:
+                ramp_u = min(1.0, (x_curr - 3.0) / 0.80)
+                step_cmd[0] = float(0.45 + ramp_u * (float(cmd[0]) - 0.45))
+        elif mode == "roll" and kind == "rough" and level == 0.0 and (ep_id % 3 == 0):
+            # Include smooth flat-ground acceleration/deceleration ramps (0.45 <-> cmd[0]) so accelerating on flat is never confused with uphill
+            phase_u = 0.5 * (1.0 - math.cos(2.0 * math.pi * float(tick) / 180.0))
+            step_cmd[0] = float(0.45 + phase_u * (max(float(cmd[0]), 0.85) - 0.45))
+        if abs(float(cmd[2])) < 1e-4 and (ep_id % 2 == 1):
+            y_pos = float(data.qpos[1])
+            if mode == "walk":
+                hdg_c = math.atan2(float(R[1, 0]), float(R[0, 0]))
+                des_c = float(np.clip(-0.25 * y_pos, -0.45, 0.45))
+                step_cmd[2] = float(np.clip(-0.50 * math.atan2(math.sin(hdg_c - des_c), math.cos(hdg_c - des_c)), -0.30, 0.30))
+            else:
+                ax_err = math.atan2(-float(R[0, 1]), float(R[1, 1]))
+                des_r = float(np.clip(-0.20 * y_pos, -0.35, 0.35))
+                step_cmd[2] = float(np.clip(-1.0 * math.atan2(math.sin(ax_err - des_r), math.cos(ax_err - des_r)), -0.35, 0.35))
         frame = np.zeros(36, dtype=np.float32)
         frame[0:3] = gyro
         frame[3:6] = R.T @ np.array([0.0, 0.0, -1.0], dtype=np.float32)
-        frame[6:9] = cmd
+        frame[6:9] = step_cmd
         frame[9:12] = np.array([0.0, 0.0, 1.0], dtype=np.float32)
         frame[12:24] = data.qpos[qi] - policy.center
         frame[24:36] = last_action
@@ -189,28 +242,79 @@ def collect_one_episode(task_args: dict) -> dict:
         history[0] = frame
 
         raw = np.clip(policy(history.reshape(-1)), -1.0, 1.0).astype(np.float32)
-        data.ctrl[ai] = policy.target(raw)
-        last_action = raw
+        target = policy.target(raw)
+        if "target_rate_limits_rad_s" in policy.doc:
+            cap = np.asarray(policy.doc["target_rate_limits_rad_s"], dtype=np.float32) * float(policy.doc["target_rate_limit_timestep_s"])
+            target = np.clip(target, last_target - cap, last_target + cap)
+        data.ctrl[ai] = target
+        last_target = target
+        last_action = effective_action(policy, target)
 
         if tick >= warmup_ticks and tick % 2 == 0:
             x, y = float(data.qpos[0]), float(data.qpos[1])
-            ptv_mm, slope_deg = local_terrain_stats(x + 0.08, y, samples, max_z, cfg_for_xml, window_m=0.35)
-            # Label 1 (UNROLLABLE / must WALK): rough >= 17mm OR uphill >= +2.5 deg.
-            # Label 0 (ROLLABLE): smooth <= 9mm AND NOT uphill (signed_slope_deg <= +1.0 deg, covers flat & smooth downhill).
-            if ptv_mm >= 17.0 or slope_deg >= 2.5:
+            if abs(x) > cfg_for_xml.half_size_m - cfg_for_xml.edge_margin_m - 0.30:
+                break
+            heading_rad = (
+                math.atan2(float(R[1, 0]), float(R[0, 0]))
+                if mode == "walk"
+                else math.atan2(-float(R[0, 1]), float(R[1, 1]))
+            )
+            # Measure roughness over +-0.35m (7x7 heightfield cells) so 30-38mm rough wavelengths are captured,
+            # while measuring signed slope on the causal +-0.25m contact footprint.
+            back_offset_m = 0.08 if mode == "walk" else 0.14
+            ptv_mm, _ = local_terrain_stats(
+                x,
+                y,
+                samples,
+                max_z,
+                cfg_for_xml,
+                window_m=0.35,
+                heading_rad=heading_rad,
+            )
+            _, slope_deg = local_terrain_stats(
+                x - back_offset_m * math.cos(heading_rad),
+                y - back_offset_m * math.sin(heading_rad),
+                samples,
+                max_z,
+                cfg_for_xml,
+                window_m=0.25,
+                heading_rad=heading_rad,
+            )
+            if kind in ("slope", "roll_flat_to_slope6", "downhill_to_flat"):
+                ptv_mm = 0.0
+            # Head 1: discrete surface roughness classification (1=rough, 0=smooth, -1=margin)
+            if ptv_mm >= 16.5:
+                y_rough = 1
+            elif ptv_mm <= 8.5:
+                y_rough = 0
+            else:
+                y_rough = -1
+            # Head 2: discrete 3-class slope classification (0=downhill, 1=flat, 2=uphill, -1=margin)
+            if slope_deg <= -2.2:
+                y_slope = 0
+            elif -1.2 <= slope_deg <= 1.2:
+                y_slope = 1
+            elif slope_deg >= 2.2:
+                y_slope = 2
+            else:
+                y_slope = -1
+            # Legacy combined unrollable binary label kept for dataset metadata
+            if ptv_mm >= 15.0 or slope_deg >= 2.5:
                 y_bin = 1
-            elif ptv_mm <= 9.0 and slope_deg <= 1.0:
+            elif ptv_mm <= 8.0 and slope_deg <= 1.0:
                 y_bin = 0
             else:
                 y_bin = -1
             feat = np.concatenate(
                 [
                     history.reshape(-1),
-                    np.array([1.0 if mode == "walk" else 0.0, 1.0 if mode == "roll" else 0.0, float(cmd[0])], dtype=np.float32),
+                    np.array([1.0 if mode == "walk" else 0.0, 1.0 if mode == "roll" else 0.0, float(step_cmd[0])], dtype=np.float32),
                 ]
             )
             features_list.append(feat)
             labels_list.append(y_bin)
+            rough_labels_list.append(y_rough)
+            slope_labels_list.append(y_slope)
             rough_mm_list.append(ptv_mm)
             slope_deg_list.append(slope_deg)
             mode_list.append(0 if mode == "walk" else 1)
@@ -221,7 +325,7 @@ def collect_one_episode(task_args: dict) -> dict:
             if not np.isfinite(data.qpos).all() or not np.isfinite(data.qvel).all():
                 failed = True
                 break
-        if failed or abs(float(data.qpos[1])) > 1.35:
+        if failed or abs(float(data.qpos[1])) > 2.80:
             break
         R = data.xmat[torso].reshape(3, 3)
         z_agl = float(data.qpos[2]) - float(
@@ -231,7 +335,7 @@ def collect_one_episode(task_args: dict) -> dict:
             if z_agl < 0.09 or z_agl > 0.55 or math.acos(float(np.clip(R[2, 2], -1.0, 1.0))) > 1.05:
                 break
         else:
-            if z_agl < 0.06 or z_agl > 0.55 or math.acos(float(np.clip(abs(R[1, 1]), 0.0, 1.0))) > 0.90:
+            if z_agl < 0.04 or z_agl > 0.55 or math.asin(float(np.clip(abs(R[2, 1]), 0.0, 1.0))) > 0.65:
                 break
 
     n = len(features_list)
@@ -241,6 +345,8 @@ def collect_one_episode(task_args: dict) -> dict:
         "n": n,
         "features": np.asarray(features_list, dtype=np.float32),
         "labels": np.asarray(labels_list, dtype=np.int32),
+        "rough_labels": np.asarray(rough_labels_list, dtype=np.int32),
+        "slope_labels": np.asarray(slope_labels_list, dtype=np.int32),
         "rough_mm": np.asarray(rough_mm_list, dtype=np.float32),
         "slope_deg": np.asarray(slope_deg_list, dtype=np.float32),
         "mode_id": np.asarray(mode_list, dtype=np.int32),
@@ -253,7 +359,7 @@ def main(argv=None):
     parser.add_argument("--walk-policy", type=Path, required=True)
     parser.add_argument("--roll-policy", type=Path, required=True)
     parser.add_argument("--handoff-bank", type=Path, required=True)
-    parser.add_argument("--walk-xml", type=Path, default=DEFAULT_WALK_XML)
+    parser.add_argument("--walk-xml", type=Path, default=DEFAULT_ROLL_XML)
     parser.add_argument("--roll-xml", type=Path, default=DEFAULT_ROLL_XML)
     parser.add_argument("--workers", type=int, default=16)
     parser.add_argument("--out", type=Path, required=True)
@@ -291,14 +397,22 @@ def main(argv=None):
                 })
                 ep_id += 1
 
-    # Roll recipes
-    roll_cmds = ([0.40, 0.0, 0.0], [0.50, 0.0, 0.0], [0.60, 0.0, 0.0], [0.52, 0.0, 0.06], [0.52, 0.0, -0.06])
+    # Roll recipes (full V7 speed & steering spectrum: 0.40 - 1.10 m/s + +-0.25 rad/s turns)
+    roll_cmds = (
+        [0.40, 0.0, 0.0],
+        [0.60, 0.0, 0.0],
+        [0.85, 0.0, 0.0],
+        [1.10, 0.0, 0.0],
+        [0.65, 0.0, 0.25],
+        [0.65, 0.0, -0.25],
+    )
     roll_terrains = [
         ("rough", 0.0, 1), ("rough", 0.0, 1), ("rough", 0.005, 1),
         ("rough", 0.015, 1), ("rough", 0.025, 1), ("rough", 0.030, 1),
-        ("rough", 0.035, 4),
+        ("rough", 0.035, 1), ("rough", 0.038, 1), ("rough", 0.035, 4),
         ("slope", 3.0, 0), ("slope", 6.0, 0), ("slope", 10.0, 0),
         ("slope", -3.0, 0), ("slope", -6.0, 0), ("slope", -10.0, 0),
+        ("downhill_to_flat", -5.0, 0), ("downhill_to_flat", -6.0, 0),
         ("roll_flat_to_rough30", 0.030, 1), ("roll_flat_to_rough30", 0.030, 1),
         ("roll_flat_to_slope6", 6.0, 0),
     ]
@@ -328,6 +442,8 @@ def main(argv=None):
     valid = [r for r in results if r["n"] > 0]
     features = np.concatenate([r["features"] for r in valid], axis=0)
     labels = np.concatenate([r["labels"] for r in valid], axis=0)
+    rough_labels = np.concatenate([r["rough_labels"] for r in valid], axis=0)
+    slope_labels = np.concatenate([r["slope_labels"] for r in valid], axis=0)
     rough_mm = np.concatenate([r["rough_mm"] for r in valid], axis=0)
     slope_deg = np.concatenate([r["slope_deg"] for r in valid], axis=0)
     mode_id = np.concatenate([r["mode_id"] for r in valid], axis=0)
@@ -339,6 +455,8 @@ def main(argv=None):
         out_npz,
         features=features,
         labels=labels,
+        rough_labels=rough_labels,
+        slope_labels=slope_labels,
         rough_mm=rough_mm,
         slope_deg=slope_deg,
         mode_id=mode_id,
@@ -349,9 +467,11 @@ def main(argv=None):
         "samples": int(len(labels)),
         "walk_samples": int(np.sum(mode_id == 0)),
         "roll_samples": int(np.sum(mode_id == 1)),
-        "flat_samples": int(np.sum(labels == 0)),
-        "rough_samples": int(np.sum(labels == 1)),
-        "gray_samples": int(np.sum(labels == -1)),
+        "rough_smooth_samples": int(np.sum(rough_labels == 0)),
+        "rough_pos_samples": int(np.sum(rough_labels == 1)),
+        "slope_downhill_samples": int(np.sum(slope_labels == 0)),
+        "slope_flat_samples": int(np.sum(slope_labels == 1)),
+        "slope_uphill_samples": int(np.sum(slope_labels == 2)),
         "feature_dim": int(features.shape[1]),
     }
     (args.out / "dataset_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")

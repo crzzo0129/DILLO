@@ -49,8 +49,8 @@ def make_rolling_student_dr_env_3d(
         raise ValueError("minimum_success_turns must be nonnegative")
     if not 0.0 <= deceleration_command_probability <= 1.0:
         raise ValueError("deceleration_command_probability must be in [0, 1]")
-    if not 0.0 <= abduction_action_scale <= 0.105:
-        raise ValueError("abduction_action_scale must be in [0.0, 0.105] rad")
+    if not 0.0 <= abduction_action_scale <= 0.15:
+        raise ValueError("abduction_action_scale must be in [0.0, 0.15] rad")
     use_abduction = abduction_action_scale > 0.0
     ppo_action_size = (
         ROLLING_CONTROLLER_ACTION_SIZE_3D
@@ -151,7 +151,9 @@ def make_rolling_student_dr_env_3d(
             )
             angular_world = data.cvel[self.torso_body_id, :3]
             angular_body = rotation.T @ angular_world
-            projected_gravity = rotation.T @ jp.asarray((0.0, 0.0, -1.0))
+            g_vec = self.sys.opt.gravity
+            g_unit = g_vec / jp.maximum(jp.linalg.norm(g_vec), 1.0e-6)
+            projected_gravity = rotation.T @ g_unit
             joint_offset = (
                 data.qpos[controller_qpos_indices]
                 - compact_position
