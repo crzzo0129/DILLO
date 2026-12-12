@@ -70,7 +70,7 @@
 > - 先利用本地 CPU / `dillo` 的 192 vCPU（不抢占 GPU 0–3 上正在跑的 3 个训练任务）搭建并单元测试统一起伏/坡道评估基准与 `36×20` 本体特征记录器；
 > - 先用已有基线权重（如 `rolling_decel_v5_dagger` 及 Stage 0 训练过程中保存的中间 checkpoint）做首轮物理边界与特征可分性预扫频，待 Stage 0 最终策略产出于后再复跑一遍标定精确阈值。
 
-- `[x]` **搭建统一起伏测试场基准**：已实现并验证 [benchmark_terrain_boundary.py](file:///c:/Users/12481/Desktop/OH-WorkSpace/DILLO_curlrobot/DILLO/scripts/benchmark_terrain_boundary.py)（含 `rough` `0–40 mm`、`k=1/4` 平滑阶与 `slope` `3°/6°/10°` 连续坡道，`cg12_dt2` 50 Hz 闭环 + 纯 `36×20` 特征 ROC-AUC 计算；单元测试 `tests/test_terrain_boundary.py` 3/3 通过）。
+- `[x]` **搭建统一起伏测试场基准**：已实现并验证 [benchmark_terrain_boundary.py](../scripts/benchmark_terrain_boundary.py)（含 `rough` `0–40 mm`、`k=1/4` 平滑阶与 `slope` `3°/6°/10°` 连续坡道，`cg12_dt2` 50 Hz 闭环 + 纯 `36×20` 特征 ROC-AUC 计算；单元测试 `tests/test_terrain_boundary.py` 3/3 通过）。
 - `[x]` **首轮双模态地形边界预扫频（CPU 112 回合）**：已基于既有部署行走策略（`deploy_exports/000176168960/rollingquad_2_deploy_000176168960.json`）与本轮凸包滚动策略（`results/rolling_convex_v6_dr_ppo/student_rtneural.json`）跑完首轮扫频，产出 `results/stage1_terrain_boundary_v1/boundary_summary.md`：
   - **平地/微起伏区（`0–10 mm`）— 滚动绝对优势区**：滚动均速 `0.507 → 0.499 m/s`、能耗 `2.23 → 2.54 τ²/m`；行走均速 `0.368 → 0.367 m/s`、能耗 `5.16 → 5.18 τ²/m`（滚动快 ~36%，能耗约减半）。
   - **过渡灰区（`20 mm`）**：滚动均速降至 `0.446 m/s`（`k=1`）、能耗升至 `3.41 τ²/m`，且横向重力抖动 `gravity_jitter` 翻倍（`0.0047 → 0.0099`）。
@@ -111,12 +111,12 @@
 > 注意：**行走态**与**滚动态**下本体信号对地面起伏的响应机理完全不同，因此估计器必须分模态或显式输入当前模态，不能把一套阈值硬套两种状态。
 
 - `[x]` **Stage 3A — 物理启发式基线（零训练快速闭环）**：
-  - 已实现 [terrain_detector_3d.py](file:///c:/Users/12481/Desktop/OH-WorkSpace/DILLO_curlrobot/DILLO/dillo_mjx/terrain_detector_3d.py)（含 `ProprioceptiveTerrainDetector` 与 `ModeSwitchStateMachine`）及多区过渡评测脚本 [benchmark_stage3a_detector.py](file:///c:/Users/12481/Desktop/OH-WorkSpace/DILLO_curlrobot/DILLO/scripts/benchmark_stage3a_detector.py)（单元测试 `tests/test_terrain_detector.py` 与 `tests/test_terrain_boundary.py` 6/6 通过）。
+  - 已实现 [terrain_detector_3d.py](../dillo_mjx/terrain_detector_3d.py)（含 `ProprioceptiveTerrainDetector` 与 `ModeSwitchStateMachine`）及多区过渡评测脚本 [benchmark_stage3a_detector.py](../scripts/benchmark_stage3a_detector.py)（单元测试 `tests/test_terrain_detector.py` 与 `tests/test_terrain_boundary.py` 6/6 通过）。
   - 在 `results/stage3a_detector_v3`（5 场景 × 4 种子 = 20 回合 CPU 评测）实测结果：
     - **滚动态**：`roll_flat_control` **0% 误报**；`roll_flat_to_rough30` **0% 误报 / 100% 检出**（延迟 `2.03 s`，检出时 **100% 存活**）；`roll_flat_to_slope6` **100% 检出**（延迟 `1.31 s`，检出时 **100% 存活**；`50%` pre-zone 触发源自车壳先于质心触坡）。
     - **行走态（暴露启发式阈值局限，直接支撑 Stage 3B 必要性）**：`walk_rough30_to_flat` 达到 **100% 检出平地恢复**（延迟 `1.51 s`），但降低平地确认门槛后 `walk_rough30_control` 在随机起伏地形的局部小平斑处出现 **75% 误判为平地**。说明单纯 0.6 s 局部二维阈值无法兼顾“快速回到滚动”与“屏蔽起伏带内局部小平斑”，需由 **Stage 3B 学习型时序估计器**解决。
 - `[x]` **Stage 3B — 学习型 `36×20` 地形起伏估计器**：
-  - 已实现 [collect_terrain_estimator_data.py](file:///c:/Users/12481/Desktop/OH-WorkSpace/DILLO_curlrobot/DILLO/scripts/collect_terrain_estimator_data.py) 与 [train_terrain_estimator.py](file:///c:/Users/12481/Desktop/OH-WorkSpace/DILLO_curlrobot/DILLO/scripts/train_terrain_estimator.py)，并在 `dillo` GPU 3 基于 `240` 回合 / `48,000` 样本（Walk `25,200` + Roll `22,800`）训练 `723→128→64→2` MLP（`results/stage3b_terrain_estimator/terrain_estimator.json`）：
+  - 已实现 [collect_terrain_estimator_data.py](../scripts/collect_terrain_estimator_data.py) 与 [train_terrain_estimator.py](../scripts/train_terrain_estimator.py)，并在 `dillo` GPU 3 基于 `240` 回合 / `48,000` 样本（Walk `25,200` + Roll `22,800`）训练 `723→128→64→2` MLP（`results/stage3b_terrain_estimator/terrain_estimator.json`）：
     - 独立验证集（`epoch=13`）：**`overall_auc = 0.9410`**、**`walk_auc = 0.9702`**、**`roll_auc = 0.9108`**、**`rough_mm_rmse = 8.17 mm`**。
   - 在 `results/stage3b_detector_eval_v2`（接入 `LearnedTerrainEstimator` 的 20 回合多区过渡 CPU 闭环复测）：
     - **完全消除 Stage 3A 行走平斑误报**：`walk_rough30_control` **0% 误报**，`walk_rough30_to_flat` **0% 误报 / 100% 检出**（延迟 **`0.65 s`**，检出时 **100% 存活**）；
@@ -130,7 +130,7 @@
 
 **阶段目标**：把感知器与四个底层策略连成真正自主的闭环系统，并在「平地 ↔ 起伏地」复合赛道上对比验证自主切换的收益。
 
-- `[x]` **实现安全切换状态机**：已在 [terrain_detector_3d.py](file:///c:/Users/12481/Desktop/OH-WorkSpace/DILLO_curlrobot/DILLO/dillo_mjx/terrain_detector_3d.py) 实现 `ModeSwitchStateMachine`（含 `2.5 s` 最短驻留时间、连续确认计数、减速联锁与 `ROLL_TO_STAND` 俯仰角热切换窗口 `±6°`）。
+- `[x]` **实现安全切换状态机**：已在 [terrain_detector_3d.py](../dillo_mjx/terrain_detector_3d.py) 实现 `ModeSwitchStateMachine`（含 `2.5 s` 最短驻留时间、连续确认计数、减速联锁与 `ROLL_TO_STAND` 俯仰角热切换窗口 `±6°`）。
 - `[x]` **复合地形赛道消融对比评测 — Stage 4 `v2` 闭环突破（`results/stage4_autonomous_switching_v2` & `v2_8seeds`）**：
   - **`r2s_failed` 根因定位与排除**：对 `v1`（`50%` 完赛、`3/8 r2s_failed` + `1/8 lateral`）的逐帧轨迹诊断确认，原 `upright_fallback` / `wait` 超时在机器**滞停于颠簸并向后倾仰（`pitch = +70°..+112°`、`wy ≈ -0.8..+0.4 rad/s`）**时强行踢腿，导致车体向后反扣呈“乌龟翻”状态（`tilt = 150°–179°`）直至超时；此外同步验证了凸包 `Roll→Stand` 直接叠加高度场训练（`roll_to_stand_rough_v1/v2b`）在 MJX 超过 27 min 未完成单轮 epoch，以及无地面穿透抬升的平地高扰动微调（`roll_to_stand_perturbed_convex_v1`，20.8 min，`75.0%` eval 未过 80% 门槛，Stage 4 跌至 `0%/25%`）。
   - **物理安全起立门控 + CEM 自扶正（`f78acfb`）**：在 `benchmark_stage4_autonomous_switching.py` 中接入（1）仅当进入动量窗（`|pitch - 90°| ≤ 8°` 且 `wy ≥ 2.8 rad/s`）或接近直立（`|pitch| ≤ 45°` 且 `|wy| ≤ 3.0`）时触发 `Roll→Stand`；（2）以 `0.55 m/s` 维持滚动过坎，若滞停或展腿 `1.2 s` 后发生 `tilt > 95°` 仰翻则触发 **`SELF_RIGHT_RETRY`**（调用高速 CEM 滚翻自扶正，最多 2 次）；（3）行走态增加中线归位纠偏（`desired_hdg = clip(-0.25*y, -0.45, 0.45)`）。
@@ -184,6 +184,9 @@
 | 2026-12-09 | Stage 3A | `[x]` | `results/stage3a_detector_v3` | 在线启发式检测器 + 状态机（20 回合多区过渡 CPU 评测） | 滚动平地 0% 误报、遇 30mm/6° 100% 检出；行走粗糙平斑易误判，推动 Stage 3B |
 | 2026-12-09 | Stage 3B | `[x]` | `results/stage3b_terrain_estimator/terrain_estimator.json` & `detector_eval_v2` | 240 回合 / 48k 样本训练 `723→128→64→2` MLP + 20 回合闭环复测（含 `v2` on `policy_48m`） | 主线（Walk V4）**AUC 0.9410**、闭环 **0% 误报 / 100% 检出（0.65–0.96 s）**；`policy_48m` 版 `v2` 离线 AUC 0.9442 但 11 s 条带 Walk 回平检出 0% |
 | 2026-12-09 | Stage 4 | `[x]` | `results/stage4_autonomous_switching_v2` & `v2_8seeds` | 物理安全 `Roll→Stand` 门控 + CEM 自扶正 + 行走中线纠偏（24 + 48 回合） | **`r2s_failed` 16/16 清零**；8 种子扩展测试 **`93.8%` 存活 / `75%` 完赛**，`roll_first` 完赛降耗 **32.8%** |
+| 2026-12-12 | Stage 0/2 | `[x]` | `Walk V8` + `Stand-to-Roll V6` + `Roll V7` + `Roll-to-Stand V1` | PLL `SE(2)` IK 质心稳态行走（115.3M 步）、全速域对称转向/下坡制动滚动、纯 RL 对称零偏航起滚 | `Walk V8` 躯干 `\|ω_xy\|` 降 **65.7%–80.0%**；`S2R V6` 静态偏航 **-0.04°**、8 相位 **100%** 捕获；移除 `cem_crouch` 外部时钟依赖 |
+| 2026-12-12 | Stage 3B | `[x]` | `Terrain Estimator V4` (`723→256→128→4`) | 410 回合 / 79,452 窗口因果接触坡度 + 粗糙度双头离散分类训练 | 离散上下坡三分类准确率 **96.28%**（行走 **97.39%** / 滚动 **95.38%**，上下坡反向误判 **0 例**），滚动粗糙度 AUC **0.897** |
+| 2026-12-12 | Stage 4 | `[x]` | `results/stage4_final_v8`（4 赛道 × 3 策略 × 4 种子 = 48 回合） | 纯四神经网络原语 + `Estimator V4` + 捕获域门控与凹谷势能守恒相位推进 | 4 类复合赛道（含 `+6°` 坡道与坡道+乱石复合赛道）**100% (16/16) 完赛与存活**；`roll_first` 提速 **+47.3%** / 降耗 **-32.4%**，`slope_test` 提速 **+21.7%** / 降耗 **-20.2%**（纯滚动 0% 卡死） |
 
 ### 5.2 路线变更日志（Changelog）
 
@@ -195,3 +198,4 @@
 | `v0.4` (2026-12-09) | `Stand→Roll v2` 使用 `h200` `3M–6M` 步 + `symmetry_reward=0.05`；`Walk V4` 从 `111M` 时拟考虑重训 | `Stand→Roll v3` 改回 `preset=4090`、`lr=5e-6`、`symmetry=0.0`、每段 `1M–1.5M` 步；`Walk V4` 保留后期突破并从 `155.98M` 续训 | `v2` 在长步数下靠不完成一圈拖满 500 步刷对称/生存奖励导致保险掉至 `18.8%`；`Walk V4` 在 `133.7M+` 自行突破停滞（`+0.404 / +0.680 m/s`），续训远优于冷启重训 |
 | `v0.5` (2026-12-09) | 原计划用单一纯 RL `Stand→Roll full_stand` 策略直接完成 `Walk→Roll` 切换，且仅凭 Stage 3A 启发式阈值切换 | ① `remap()` 兼容小幅外展角度空间（`f6c6b95`），Stage 4 启用 **`cem_crouch`（`0.36 s` 收拢 + CEM 对称振荡器）** 达成 `5.66 rad/s` 热交接；② Stage 3B 学习型 MLP 替代行走态单阈值启发式；③ Stage 4 收紧 `Roll→Stand` 热切窗为 `pitch ±6°`、`wy ≥ 2.5 rad/s` | `v3/v4/v5` 纯 RL 在 `crouch→full_stand` 出现 KL 爆炸或零捕获停滞，且热切时带 `0.60 m/s` 行走初速无法直接滚起；Stage 3B MLP 将行走平斑误报从 `75%` 降至 **`0%`**；Stage 4 实测揭示下一步瓶颈在 **颠簸面 `Roll→Stand` 微调（H3）** 与 **Walk 切换至凸包 XML 训练** |
 | `v0.6` (2026-12-09) | ① Rough Walk 直接在 raw-STL 叠加高度场续训；② 认为 `r2s_failed` 只能靠在高度场/大幅初始倾角扰动上重训 `Roll→Stand` 解决 | ① Walk 暴露 `--collision-model foot-spheres`（`a8d6c28`），31.5 min 完成 60M 步并零样本迁移凸包 CPU（`policy_48m.json`）；② 保留平地 Walk V4 + Stage 3B `v1` 用于复合平/颠簸切换；③ Stage 4 改为 **物理安全 `Roll→Stand` 触发门控（动量窗 `±8° & wy≥2.8` 或直立 `±45°`）+ 滞停/反扣 CEM 自扶正 + 行走中线纠偏（`f78acfb`）** | raw-STL 2h 零进展，`foot-spheres` 提速 **>50×** 且 `policy_48m` 陡坡提速 **2.4×–3.0×**；凸包×高度场 `Roll→Stand` 单轮 >27 min 卡滞且无抬升扰动微调在 `±0.45 rad` 出现碰撞穿模降至 `75%`；日志定位 `r2s_failed` 真因是“滞停后仰 `+70°..+112°` 强行踢腿致反扣”，门控+自扶正将 `r2s_failed` 从 `3/8` 降至 **`0/16`**，8 种子存活率升至 **`93.8%` / 完赛 `75%`** |
+| `v0.7` (2026-12-12) | ① 行走高频躯干抖动、滚动高速转向掉速、`Stand→Roll` 依赖 `cem_crouch` 外部振荡器；② 地形估计器回归连续坡角且在坡脚加速区存在伪上坡误报 | ① 完成 **`Walk V8`**（PLL 锁相 IK + 整机质心/躯干阻尼）、**`Roll V7`**（全速域对称转向 + 下坡再生制动）与 **`Stand-to-Roll V6`**（纯 RL 对称零偏航起滚），全部统一至 `720→12` 零外部时钟接口；② 升级 **`Terrain Estimator V4`** 为粗糙度 + 因果接触三分类上下坡双头离散分类器（`96.28%` 准确率）并引入凹谷势能守恒相位推进 | 四类 14.5 m 复合赛道（`roll_first`、`walk_first`、`slope_test`、`composite_slope_rough`）闭环终验达到 **`100% (16/16)` 完赛率与存活率**，下坡自动降速再生制动稳健通过，彻底消除外部 CEM 时钟依赖与坡脚伪切换 |

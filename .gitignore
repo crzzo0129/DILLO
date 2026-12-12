@@ -79,6 +79,8 @@ estimator.json
 *.avi
 *.webm
 *.gif
+!docs/media/
+!docs/media/*.gif
 *.png
 *.jpg
 *.jpeg
